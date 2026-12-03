@@ -83,13 +83,18 @@
                 ? (activeJobMessage ? (runInfo ? `${runInfo} | ${activeJobMessage}` : activeJobMessage) : (runInfo || `${sentRows}/${totalRows} gesendet, ${remainingRows} offen.`))
                 : `${sentRows}/${totalRows} gesendet, ${remainingRows} offen.`;
 
+            const personalizedPdfCount = Number(campaign.personalized_pdf_count || 0);
+            const hasAppPassword = Boolean(campaign.has_app_password);
+            const attachmentCount = Number(campaign.attachment_count || 0);
+
             return `
                 <article class="campaign-card" data-campaign-id="${escapeHtml(campaignId)}">
                     <h3>${escapeHtml(campaign.full_name || campaign.name || "Unnamed campaign")}</h3>
                     <div class="campaign-meta">
                         Modus: <strong>${escapeHtml(campaign.mode || "")}</strong><br>
                         Absender: <span>${escapeHtml(campaign.sender_email || "k. A.")}</span><br>
-                        Anhaenge: <span>${escapeHtml(campaign.attachment_count || 0)}</span><br>
+                        Anhaenge: <span>${attachmentCount}</span>${personalizedPdfCount > 0 ? ` &middot; Personalisierte PDFs: <strong>${personalizedPdfCount}</strong>` : ""}<br>
+                        App-Passwort: <strong>${hasAppPassword ? "Gespeichert" : "Nicht gespeichert"}</strong><br>
                         Aktualisiert: <span>${escapeHtml(campaign.updated_at || "")}</span>
                     </div>
 

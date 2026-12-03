@@ -468,6 +468,10 @@
                     </div>
 
                     <div class="ab-card-actions">
+                        <button type="button" class="ab-btn-card-action ab-btn-anschreiben" data-anschreiben-btn title="Create Anschreiben PDFs from this Leads List">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+                            <span>Anschreiben</span>
+                        </button>
                         <button type="button" class="ab-btn-card-action ab-btn-preview" data-preview-btn title="Preview dataset in table">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                             <span>Preview</span>
@@ -531,6 +535,10 @@
                         <td class="ab-td-date">${escapeHtml(item.modified_at || "N/A")}</td>
                         <td class="ab-td-actions">
                             <div class="ab-table-actions">
+                                <button type="button" class="ab-btn-card-action ab-btn-anschreiben" data-anschreiben-btn title="Create Anschreiben PDFs from this Leads List">
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+                                    <span>Anschreiben</span>
+                                </button>
                                 <button type="button" class="ab-btn-card-action ab-btn-preview" data-preview-btn title="Preview dataset">
                                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                                     <span>Preview</span>
@@ -1413,6 +1421,16 @@
                     card.classList.remove("is-selected");
                 }
                 updateBatchBar();
+                return;
+            }
+
+            // Anschreiben button (auto-loads Leads List into /create-anschreibens)
+            const anschreibenBtn = event.target.closest("[data-anschreiben-btn]");
+            if (anschreibenBtn && filename) {
+                try {
+                    window.sessionStorage.setItem("anschreiben:pending-filename", filename);
+                } catch (_e) {}
+                window.location.href = `/create-anschreibens?filename=${encodeURIComponent(filename)}`;
                 return;
             }
 

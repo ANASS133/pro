@@ -63,6 +63,9 @@
             filenameFormat: "{{Unternehmen}}",
             variantNames: ["Variation 1"],
             previewRowIndex: 0,
+            workMode: "bulk",
+            uploadedSourceFile: null,
+            activeProfessionKey: "",
             isDirty: false,
             history: [],
             historyIndex: -1,
@@ -240,6 +243,32 @@
             btnFormal: document.getElementById("as-btn-formal"),
             btnNatural: document.getElementById("as-btn-natural"),
             editorRefineStatus: document.getElementById("as-editor-refine-status"),
+            modeSingleBtn: document.getElementById("as-mode-single-btn"),
+            modeBulkBtn: document.getElementById("as-mode-bulk-btn"),
+            openDesignDrawerBtn: document.getElementById("as-open-design-drawer-btn"),
+            closeDesignDrawerBtn: document.getElementById("as-close-design-drawer-btn"),
+            designDrawer: document.getElementById("as-design-drawer"),
+            designDrawerBackdrop: document.getElementById("as-design-drawer-backdrop"),
+            designActiveDot: document.getElementById("as-design-active-dot"),
+            blockerBanner: document.getElementById("as-blocker-banner"),
+            blockerText: document.getElementById("as-blocker-text"),
+            moreAiMenu: document.getElementById("as-more-ai-menu"),
+            generateBtnLabel: document.getElementById("as-generate-btn-label"),
+            previewDownloadBtn: document.getElementById("as-preview-download-btn"),
+            layoutPresetBtns: root.querySelectorAll("[data-layout-preset]"),
+            sourceFileDropzone: document.getElementById("as-source-file-dropzone"),
+            sourceFileInput: document.getElementById("as-source-file-input"),
+            sourceFilePill: document.getElementById("as-source-file-pill"),
+            sourceTypeBadge: document.getElementById("as-source-type-badge"),
+            sourceFileName: document.getElementById("as-source-file-name"),
+            sourceFileClear: document.getElementById("as-source-file-clear"),
+            professionPills: root.querySelectorAll("[data-profession-template]"),
+            abVariantsToggle: document.getElementById("as-ab-variants-toggle"),
+            buildTemplateBtn: document.getElementById("as-build-template-btn"),
+            buildTemplateText: document.getElementById("as-build-template-text"),
+            generateAbBtn: document.getElementById("as-generate-ab-btn"),
+            inlineStationeryBtn: document.getElementById("as-inline-stationery-btn"),
+            toEmailLabel: document.getElementById("as-to-email-label"),
         };
 
         const requiredKeys = [
@@ -286,7 +315,7 @@
             };
         }
 
-        if (!els.exportSelect || !els.loadExportBtn) {
+        if (!els.exportSelect) {
             return {
                 show() {},
                 hide() {},
@@ -410,6 +439,82 @@
             els.filenameFormat.value = raw === "{{Unternehmen}}" ? defaultFilenameFormatLabel : raw;
         }
 
+        const LAYOUT_PRESETS = {
+            din5008: {
+                font_size: 11,
+                line_height: 5,
+                margin_top: 20,
+                margin_bottom: 20,
+                margin_left: 20,
+                margin_right: 20,
+                text_width: 170,
+                text_height: 257,
+            },
+            compact: {
+                font_size: 10,
+                line_height: 4.5,
+                margin_top: 16,
+                margin_bottom: 16,
+                margin_left: 18,
+                margin_right: 18,
+                text_width: 174,
+                text_height: 265,
+            },
+            spacious: {
+                font_size: 11.5,
+                line_height: 5.5,
+                margin_top: 24,
+                margin_bottom: 24,
+                margin_left: 24,
+                margin_right: 24,
+                text_width: 162,
+                text_height: 249,
+            },
+        };
+
+        function matchesLayoutPreset(preset) {
+            return (
+                toNumber(els.fontSizeInput.value, defaultLayout.font_size) === preset.font_size
+                && toNumber(els.lineHeightInput.value, defaultLayout.line_height) === preset.line_height
+                && toNumber(els.marginTopInput.value, defaultLayout.margin_top) === preset.margin_top
+                && toNumber(els.marginBottomInput.value, defaultLayout.margin_bottom) === preset.margin_bottom
+                && toNumber(els.marginLeftInput.value, defaultLayout.margin_left) === preset.margin_left
+                && toNumber(els.marginRightInput.value, defaultLayout.margin_right) === preset.margin_right
+                && toNumber(els.textWidthInput.value, defaultLayout.text_width) === preset.text_width
+                && toNumber(els.textHeightInput.value, defaultLayout.text_height) === preset.text_height
+            );
+        }
+
+        function syncLayoutPresetState() {
+            let activeKey = null;
+            Object.entries(LAYOUT_PRESETS).forEach(([key, preset]) => {
+                if (matchesLayoutPreset(preset)) {
+                    activeKey = key;
+                }
+            });
+            if (els.layoutPresetBtns) {
+                els.layoutPresetBtns.forEach((btn) => {
+                    btn.classList.toggle("is-active", btn.dataset.layoutPreset === activeKey);
+                });
+            }
+            updateDesignIndicator(activeKey);
+        }
+
+        function updateDesignIndicator(activePresetKey) {
+            if (!els.designActiveDot) return;
+            const hasStationery = Boolean(state.activeBgTemplateId || state.designPdfName);
+            const isDefaultPreset = activePresetKey ? activePresetKey === "din5008" : matchesLayoutPreset(LAYOUT_PRESETS.din5008);
+            els.designActiveDot.hidden = !(hasStationery || !isDefaultPreset);
+        }
+
+        function applyLayoutPreset(presetKey) {
+            const preset = LAYOUT_PRESETS[presetKey];
+            if (!preset) return;
+            setLayoutInputs(preset);
+            syncLayoutPresetState();
+            scheduleLivePreviewUpdate();
+        }
+
         function setLayoutInputs(layout) {
             const normalizedLayout = layout || {};
             els.fontSizeInput.value = normalizedLayout.font_size ?? defaultLayout.font_size;
@@ -426,6 +531,7 @@
             if (normalizedLayout.din_5008_preset) state.dinPreset = normalizedLayout.din_5008_preset;
             if (normalizedLayout.show_fold_marks !== undefined) state.showFoldMarks = Boolean(normalizedLayout.show_fold_marks);
             if (normalizedLayout.watermark !== undefined) state.watermarkText = normalizedLayout.watermark;
+            syncLayoutPresetState();
         }
 
         function getLayoutOptions() {
@@ -486,13 +592,45 @@
         }
 
         function updateReadiness() {
+            const count = state.previewRows?.length || 0;
+            const editorText = els.templateEditor?.value || "";
+            const matches = editorText.match(/\{\{([^}]+)\}\}/g) || [];
+            const knownTokens = new Set([
+                ...state.columns,
+                "Bewerber_Name",
+                "Bewerber_Email",
+                "Bewerber_Telefon",
+                "Bewerber_Strasse",
+                "Bewerber_PLZ_Ort",
+                "Bewerber_Titel",
+                "Bewerber_Erfahrung",
+                "Unternehmen",
+                "Strasse",
+                "PLZ",
+                "Ort",
+                "Position",
+                "custom_hook",
+                "salutation",
+                "ansprechpartner",
+                "geschaeftsfuehrer",
+                "heutigenDatum",
+            ]);
+            const unresolved = matches
+                .map(m => m.replace(/^\{\{|\}\}$/g, "").trim())
+                .filter(t => t && !knownTokens.has(t));
+
+            if (els.generateBtnLabel) {
+                els.generateBtnLabel.textContent = count > 0
+                    ? `Generate All PDFs (${count})`
+                    : "Generate All PDFs";
+            }
+
             if (els.checkRecords) {
-                const count = state.previewRows?.length || 0;
                 els.checkRecords.textContent = `${count} ${count === 1 ? 'Contact' : 'Contacts'}`;
             }
             if (els.checkVariants) {
-                const count = state.templates?.length || 1;
-                els.checkVariants.textContent = `${count} ${count === 1 ? 'Variation' : 'Variations'}`;
+                const vCount = state.templates?.length || 1;
+                els.checkVariants.textContent = `${vCount} ${vCount === 1 ? 'Variation' : 'Variations'}`;
             }
             if (els.checkDesign) {
                 if (state.activeBgTemplateId) {
@@ -504,20 +642,6 @@
                 }
             }
             if (els.checkPlaceholders) {
-                const editorText = els.templateEditor?.value || "";
-                const matches = editorText.match(/\{\{([^}]+)\}\}/g) || [];
-                const knownTokens = new Set([
-                    ...state.columns,
-                    "custom_hook",
-                    "salutation",
-                    "ansprechpartner",
-                    "geschaeftsfuehrer",
-                    "heutigenDatum",
-                ]);
-                const unresolved = matches
-                    .map(m => m.replace(/^\{\{|\}\}$/g, "").trim())
-                    .filter(t => !knownTokens.has(t));
-
                 if (unresolved.length > 0 && state.columns.length > 0) {
                     els.checkPlaceholders.textContent = `${unresolved.length} incomplete`;
                     els.checkPlaceholders.className = "as-item-val is-warn";
@@ -527,14 +651,33 @@
                 }
             }
             if (els.readinessPill) {
-                const hasData = state.previewRows?.length > 0;
-                const hasText = Boolean((els.templateEditor?.value || "").trim());
+                const hasData = count > 0;
+                const hasText = Boolean(editorText.trim());
                 if (hasData && hasText) {
                     els.readinessPill.textContent = "Ready";
                     els.readinessPill.className = "as-readiness-pill ready";
                 } else {
                     els.readinessPill.textContent = !hasData ? "Waiting for data" : "Empty text";
                     els.readinessPill.className = "as-readiness-pill waiting";
+                }
+            }
+
+            if (els.blockerBanner && els.blockerText) {
+                let blocker = "";
+                if (unresolved.length > 0 && state.columns.length > 0) {
+                    blocker = `Unmatched placeholders: ${unresolved.map((t) => `{{${t}}}`).join(", ")}`;
+                } else if (state.workMode === "bulk" && (!state.sessionId || count === 0)) {
+                    blocker = "Pick a Leads List in the top bar to preview companies and generate PDFs.";
+                } else if (state.workMode === "single" && !state.clientId && !editorText.trim()) {
+                    blocker = "Select a candidate profile to generate a tailored Anschreiben.";
+                }
+
+                if (blocker) {
+                    els.blockerText.textContent = blocker;
+                    els.blockerBanner.hidden = false;
+                } else {
+                    els.blockerText.textContent = "";
+                    els.blockerBanner.hidden = true;
                 }
             }
         }
@@ -666,36 +809,47 @@
             }
         }
 
-        function setDisplayMode(mode) {
-            const validModes = ["editor", "split", "preview"];
-            const targetMode = validModes.includes(mode) ? mode : "split";
-            state.displayMode = targetMode;
-
+        function setDisplayMode(_mode) {
+            state.displayMode = "split";
             if (els.studioRoot) {
-                els.studioRoot.dataset.displayMode = targetMode;
+                els.studioRoot.dataset.displayMode = "split";
             }
-
-            if (els.modeBtns) {
-                els.modeBtns.forEach((btn) => {
-                    btn.classList.toggle("is-active", btn.dataset.mode === targetMode);
-                });
-            }
-
-            try {
-                window.localStorage.setItem("as_display_mode", targetMode);
-            } catch (_e) {}
-
-            if (targetMode !== "editor" && (!els.livePreviewIframe || !els.livePreviewIframe.src)) {
+            if (!els.livePreviewIframe || !els.livePreviewIframe.src) {
                 updateLivePreview(state.previewRowIndex, true).catch(() => {});
             }
         }
 
         function initDisplayMode() {
-            let savedMode = "split";
-            try {
-                savedMode = window.localStorage.getItem("as_display_mode") || "split";
-            } catch (_e) {}
-            setDisplayMode(savedMode);
+            setDisplayMode("split");
+        }
+
+        function setWorkMode(mode) {
+            const targetMode = mode === "bulk" ? "bulk" : "single";
+            state.workMode = targetMode;
+            if (els.studioRoot) {
+                els.studioRoot.dataset.workMode = targetMode;
+            }
+            if (els.modeSingleBtn) {
+                const isSingle = targetMode === "single";
+                els.modeSingleBtn.classList.toggle("is-active", isSingle);
+                els.modeSingleBtn.setAttribute("aria-selected", String(isSingle));
+            }
+            if (els.modeBulkBtn) {
+                const isBulk = targetMode === "bulk";
+                els.modeBulkBtn.classList.toggle("is-active", isBulk);
+                els.modeBulkBtn.setAttribute("aria-selected", String(isBulk));
+            }
+            updateReadiness();
+        }
+
+        function openDesignDrawer() {
+            if (els.designDrawer) els.designDrawer.hidden = false;
+            if (els.designDrawerBackdrop) els.designDrawerBackdrop.hidden = false;
+        }
+
+        function closeDesignDrawer() {
+            if (els.designDrawer) els.designDrawer.hidden = true;
+            if (els.designDrawerBackdrop) els.designDrawerBackdrop.hidden = true;
         }
 
         async function updateLivePreview(rowIndex = state.previewRowIndex, silent = true) {
@@ -973,6 +1127,7 @@
                 els.designFileName.textContent = "";
                 els.designFileInfo.hidden = true;
             }
+            updateDesignIndicator();
         }
 
         function setSourcePrompt(message) {
@@ -1278,14 +1433,6 @@
 
                 populate(els.clientSelect);
                 populate(els.quickClientSelect);
-
-                // Auto-select candidate if active_client_id is available or defaults exist
-                const defaultId = state.clientId || data.active_client_id || (clients.length > 0 ? clients[0].id : null);
-                if (defaultId && !state.clientId) {
-                    if (els.clientSelect) els.clientSelect.value = defaultId;
-                    if (els.quickClientSelect) els.quickClientSelect.value = defaultId;
-                    onStudioClientSelected(defaultId).catch(() => {});
-                }
             } catch (_) {}
         }
 
@@ -1301,6 +1448,7 @@
             if (!clientId) {
                 if (els.applicationSummary) els.applicationSummary.hidden = true;
                 if (els.quickCvCard) els.quickCvCard.hidden = true;
+                updateReadiness();
                 return;
             }
 
@@ -1348,13 +1496,12 @@
                 const expDetail = (firstExp.job_title || firstExp.position) ? ` (${firstExp.job_title || firstExp.position})` : "";
                 const targetRole = profile.target_occupation || profile.target_title || "Ausbildung Fachinformatiker Anwendungsentwicklung";
 
-                // Update studio applicant banner if elements exist
+                // Keep applicant banner synced silently without duplicating the CV card
                 if (els.summaryName) els.summaryName.textContent = clientName;
                 if (els.summaryBereich) els.summaryBereich.textContent = fieldName;
                 if (els.summaryEmail) els.summaryEmail.textContent = candEmail;
                 if (els.summaryWhatsapp) els.summaryWhatsapp.textContent = candPhone;
                 if (els.summaryDocuments) els.summaryDocuments.textContent = `${(client.documents || applicant.documents ? 1 : 0)} Dokumente`;
-                if (els.applicationSummary) els.applicationSummary.hidden = false;
 
                 // Update Quick CV card
                 if (els.quickCvName) els.quickCvName.textContent = clientName;
@@ -1445,6 +1592,7 @@
                 renderPreview(state.previewRows);
                 renderPlaceholders(state.columns);
                 updateEditorStats();
+                updateReadiness();
                 scheduleLivePreviewUpdate();
 
                 // Sync candidate selection to active backend PDF session
@@ -1663,6 +1811,11 @@
             }
 
             state.transferReadyCount = Number(data.transfer_ready || 0);
+            if (els.toEmailLabel) {
+                els.toEmailLabel.textContent = state.transferReadyCount > 0
+                    ? `Send Emails (${state.transferReadyCount}) →`
+                    : "Send Emails →";
+            }
             if (
                 transferEnabled
                 && !state.editCampaignId
@@ -1819,17 +1972,8 @@
                         .join("");
                 }
 
-                if (els.atsCostBadge && els.atsCostText) {
-                    els.atsCostBadge.hidden = false;
-                    if (data.from_cache) {
-                        els.atsCostBadge.className = "ats-cost-badge cached";
-                        els.atsCostText.textContent = "⚡ 0 Tokens (Cached - $0.00)";
-                    } else {
-                        const cost = data.usage?.estimated_cost_usd || 0.00003;
-                        const tokens = data.usage?.total_tokens || 0;
-                        els.atsCostBadge.className = "ats-cost-badge";
-                        els.atsCostText.textContent = `⚡ ${tokens} Tokens | $${cost.toFixed(6)} USD`;
-                    }
+                if (els.atsCostBadge) {
+                    els.atsCostBadge.hidden = true;
                 }
 
                 if (els.atsResultArea) els.atsResultArea.hidden = false;
@@ -1838,7 +1982,7 @@
                 showToast(err.message || "Optimization failed");
             } finally {
                 els.atsRunBtn.disabled = false;
-                els.atsRunBtn.innerHTML = '<svg class="btn-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg><span>Generate Optimized Bullet Points (~$0.00003)</span>';
+                els.atsRunBtn.innerHTML = '<span>Generate Optimized Bullet Points</span>';
             }
         }
 
@@ -1924,17 +2068,8 @@
                     els.hookResultText.textContent = `"${currentGoldenHook}"`;
                 }
 
-                if (els.hookCostBadge && els.hookCostText) {
-                    els.hookCostBadge.hidden = false;
-                    if (data.from_cache) {
-                        els.hookCostBadge.className = "ats-cost-badge cached";
-                        els.hookCostText.textContent = "⚡ 0 Tokens (Cached - $0.00)";
-                    } else {
-                        const cost = data.usage?.estimated_cost_usd || 0.000015;
-                        const tokens = data.usage?.total_tokens || 0;
-                        els.hookCostBadge.className = "ats-cost-badge";
-                        els.hookCostText.textContent = `⚡ ${tokens} Tokens | $${cost.toFixed(6)} USD`;
-                    }
+                if (els.hookCostBadge) {
+                    els.hookCostBadge.hidden = true;
                 }
 
                 if (els.hookResultArea) els.hookResultArea.hidden = false;
@@ -1943,7 +2078,7 @@
                 showToast(err.message || "Generation failed");
             } finally {
                 els.hookRunBtn.disabled = false;
-                els.hookRunBtn.innerHTML = '<svg class="btn-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"></path></svg><span>Generate Golden Hook (~$0.000015)</span>';
+                els.hookRunBtn.innerHTML = '<span>Generate Golden Hook</span>';
             }
         }
 
@@ -2221,21 +2356,18 @@
             const placeholder = document.createElement("option");
             placeholder.value = "";
             placeholder.textContent = items.length
-                ? "Please select a domain"
-                : "No export files found";
+                ? "Select Leads List (Excel / CSV)..."
+                : "No Leads Lists found";
             els.exportSelect.appendChild(placeholder);
 
             items.forEach((item) => {
                 const option = document.createElement("option");
                 const filename = String(item?.filename || "").trim();
                 const rowCountDisplay = String(item?.row_count_display ?? "N/A");
-                const modifiedAt = String(item?.modified_at || "").trim();
                 const domainName = String(item?.domain_name || filename).trim() || filename;
 
                 option.value = filename;
-                option.textContent = modifiedAt
-                    ? `${domainName} (${rowCountDisplay} rows, ${modifiedAt})`
-                    : `${domainName} (${rowCountDisplay} rows)`;
+                option.textContent = `${domainName} (${rowCountDisplay} leads)`;
                 els.exportSelect.appendChild(option);
             });
 
@@ -2244,11 +2376,13 @@
             }
 
             els.exportSelect.disabled = !items.length;
-            els.loadExportBtn.disabled = !String(els.exportSelect.value || "").trim();
+            if (els.loadExportBtn) {
+                els.loadExportBtn.disabled = !String(els.exportSelect.value || "").trim();
+            }
         }
 
         async function ensureExportOptionsLoaded(force) {
-            if (!els.exportSelect || !els.loadExportBtn) {
+            if (!els.exportSelect) {
                 return [];
             }
             if (exportOptionsLoaded && !force) {
@@ -2320,8 +2454,11 @@
             );
             if (els.exportSelect) {
                 els.exportSelect.value = normalizedFilename;
+            }
+            if (els.loadExportBtn) {
                 els.loadExportBtn.disabled = false;
             }
+            setWorkMode("bulk");
             if (updateQuery) {
                 const params = new URLSearchParams();
                 params.set("filename", normalizedFilename);
@@ -2444,7 +2581,12 @@
                 applyLoadedSession(payload.session, displayName);
                 if (els.exportSelect && payload.session.filename) {
                     els.exportSelect.value = String(payload.session.filename || "");
-                    els.loadExportBtn.disabled = !String(els.exportSelect.value || "").trim();
+                    if (els.loadExportBtn) {
+                        els.loadExportBtn.disabled = !String(els.exportSelect.value || "").trim();
+                    }
+                }
+                if (payload.mode === "edit_campaign" || payload.mode === "autoload" || payload.mode === "export_file" || payload.session.filename) {
+                    setWorkMode("bulk");
                 }
 
                 if (payload.session.application_summary) {
@@ -2629,25 +2771,266 @@
 
             if (bestMatch) {
                 els.exportSelect.value = bestMatch;
-                els.loadExportBtn.disabled = false;
+                if (els.loadExportBtn) {
+                    els.loadExportBtn.disabled = false;
+                }
                 loadExportFilename(bestMatch, false).catch(() => {});
+            }
+        }
+
+        async function loadAiStatus() {
+            if (!els.aiEnginePill) return;
+            try {
+                const res = await fetch("/api/ai-status");
+                if (res.ok) {
+                    const data = await res.json();
+                    const isConnected = Boolean(
+                        data.is_configured
+                        || data.status === "connected"
+                        || (data.status === "configured" && data.ai_connected)
+                    );
+                    if (isConnected) {
+                        const prov = String(data.primary_provider || data.active_provider || "AI").toUpperCase();
+                        const model = String(data.active_model || "");
+                        els.aiEnginePill.textContent = model ? `${prov} (${model}) • Ready` : `${prov} • Ready`;
+                        els.aiEnginePill.className = "as-ai-status-pill is-connected";
+                    } else {
+                        els.aiEnginePill.textContent = "Fallback Template Mode";
+                        els.aiEnginePill.className = "as-ai-status-pill is-offline";
+                    }
+                }
+            } catch (_e) {
+                if (els.aiEnginePill) {
+                    els.aiEnginePill.textContent = "AI Engine Offline";
+                    els.aiEnginePill.className = "as-ai-status-pill is-offline";
+                }
             }
         }
 
         function bindEvents() {
             bindDropZone(els.designDropZone, els.designFileInput, handleDesignFiles);
 
-            if (els.exportSelect && els.loadExportBtn) {
+            if (els.exportSelect) {
                 els.exportSelect.addEventListener("change", () => {
-                    els.loadExportBtn.disabled = !String(els.exportSelect.value || "").trim();
+                    const selected = String(els.exportSelect.value || "").trim();
+                    if (els.loadExportBtn) {
+                        els.loadExportBtn.disabled = !selected;
+                    }
+                    if (!selected) return;
+                    loadExportFilename(selected, true).catch((error) => {
+                        hideProgress();
+                        showInlineError(error.message || "Could not load export data.");
+                        showToast(error.message || "Could not load export data.");
+                    });
                 });
+            }
 
+            if (els.loadExportBtn && els.exportSelect) {
                 els.loadExportBtn.addEventListener("click", () => {
                     loadExportFilename(els.exportSelect.value, true).catch((error) => {
                         hideProgress();
                         showInlineError(error.message || "Could not load export data.");
                         showToast(error.message || "Could not load export data.");
                     });
+                });
+            }
+
+            if (els.modeSingleBtn) {
+                els.modeSingleBtn.addEventListener("click", () => setWorkMode("single"));
+            }
+            if (els.modeBulkBtn) {
+                els.modeBulkBtn.addEventListener("click", () => setWorkMode("bulk"));
+            }
+
+            if (els.openDesignDrawerBtn) {
+                els.openDesignDrawerBtn.addEventListener("click", openDesignDrawer);
+            }
+            if (els.closeDesignDrawerBtn) {
+                els.closeDesignDrawerBtn.addEventListener("click", closeDesignDrawer);
+            }
+            if (els.designDrawerBackdrop) {
+                els.designDrawerBackdrop.addEventListener("click", closeDesignDrawer);
+            }
+
+            if (els.layoutPresetBtns) {
+                els.layoutPresetBtns.forEach((btn) => {
+                    btn.addEventListener("click", () => {
+                        applyLayoutPreset(btn.dataset.layoutPreset);
+                    });
+                });
+            }
+
+            if (els.inlineStationeryBtn) {
+                els.inlineStationeryBtn.addEventListener("click", openBgTemplatesModal);
+            }
+
+            function setUploadedSourceFile(file, detectedType) {
+                state.uploadedSourceFile = file || null;
+                if (file && els.sourceFilePill && els.sourceFileName && els.sourceTypeBadge) {
+                    els.sourceFileName.textContent = file.name;
+                    els.sourceTypeBadge.textContent = detectedType === "anschreiben"
+                        ? "Anschreiben Detected"
+                        : detectedType === "cv"
+                            ? "CV Detected"
+                            : "Document Ready";
+                    els.sourceFilePill.hidden = false;
+                } else if (els.sourceFilePill) {
+                    els.sourceFilePill.hidden = true;
+                }
+            }
+
+            async function buildFromSource(options = {}) {
+                const file = options.file !== undefined ? options.file : state.uploadedSourceFile;
+                const professionKey = options.professionKey !== undefined ? options.professionKey : state.activeProfessionKey;
+                const existingText = options.existingText !== undefined
+                    ? options.existingText
+                    : (els.templateEditor ? els.templateEditor.value.trim() : "");
+                const generateAb = options.generateAb !== undefined
+                    ? Boolean(options.generateAb)
+                    : Boolean(els.abVariantsToggle ? els.abVariantsToggle.checked : true);
+
+                if (els.buildTemplateBtn) els.buildTemplateBtn.disabled = true;
+                if (els.generateAbBtn) els.generateAbBtn.disabled = true;
+                if (els.buildTemplateText) els.buildTemplateText.textContent = generateAb ? "Building 3 A/B variations..." : "Building template...";
+                if (els.quickGenStatus) {
+                    els.quickGenStatus.hidden = false;
+                    els.quickGenStatus.textContent = file
+                        ? `Analyzing "${file.name}" and wiring bulk placeholders...`
+                        : "Synthesizing bulk cover letter template...";
+                }
+
+                try {
+                    let res;
+                    if (file) {
+                        const fd = new FormData();
+                        fd.append("file", file);
+                        if (state.sessionId) fd.append("session_id", state.sessionId);
+                        if (professionKey) fd.append("profession_key", professionKey);
+                        fd.append("generate_ab", generateAb ? "true" : "false");
+                        res = await fetch(`${API_BASE}/create-anschreibens/build-from-source`, {
+                            method: "POST",
+                            body: fd,
+                        });
+                    } else {
+                        res = await fetch(`${API_BASE}/create-anschreibens/build-from-source`, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                                session_id: state.sessionId || "",
+                                profession_key: professionKey || "",
+                                existing_text: !professionKey ? existingText : "",
+                                generate_ab: generateAb,
+                            }),
+                        });
+                    }
+
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok || !data.success || !Array.isArray(data.templates) || !data.templates.length) {
+                        throw new Error(data.error || "Could not build bulk template.");
+                    }
+
+                    if (file) {
+                        setUploadedSourceFile(file, data.detected_type);
+                    }
+
+                    // Apply extracted applicant info to previewRows if present
+                    const appInfo = data.extracted_applicant || {};
+                    if (Array.isArray(state.previewRows) && state.previewRows.length > 0 && (appInfo.name || appInfo.email || appInfo.phone)) {
+                        state.previewRows.forEach((row) => {
+                            if (appInfo.name && !row.Bewerber_Name) row.Bewerber_Name = appInfo.name;
+                            if (appInfo.email && !row.Bewerber_Email) row.Bewerber_Email = appInfo.email;
+                            if (appInfo.phone && !row.Bewerber_Telefon) row.Bewerber_Telefon = appInfo.phone;
+                        });
+                        ["Bewerber_Name", "Bewerber_Email", "Bewerber_Telefon"].forEach((col) => {
+                            if (!state.columns.includes(col)) state.columns.push(col);
+                        });
+                        renderPlaceholders(state.columns);
+                    }
+
+                    state.templates = data.templates.map((t) => String(t || ""));
+                    state.variantNames = Array.isArray(data.variant_names) && data.variant_names.length
+                        ? data.variant_names
+                        : state.templates.map((_, i) => `Variation ${i + 1}`);
+                    state.activeTemplateIndex = 0;
+
+                    loadActiveTemplateIntoEditor();
+                    setSaveStatus(false);
+                    updateReadiness();
+
+                    if (state.sessionId) {
+                        await saveTemplate({ silent: true });
+                        await updateLivePreview(state.previewRowIndex || 0, false);
+                    }
+
+                    const modeTag = data.detected_type === "cv"
+                        ? "from CV"
+                        : data.detected_type === "anschreiben"
+                            ? "from Anschreiben"
+                            : "from Profession Template";
+                    showToast(`Ready: ${state.templates.length} variation(s) built ${modeTag}!`);
+                } catch (err) {
+                    showToast(err.message || "Failed to build template");
+                    showInlineError(err.message || "Failed to build template");
+                } finally {
+                    if (els.buildTemplateBtn) els.buildTemplateBtn.disabled = false;
+                    if (els.generateAbBtn) els.generateAbBtn.disabled = false;
+                    if (els.buildTemplateText) els.buildTemplateText.textContent = "Build Bulk Template (AI)";
+                    if (els.quickGenStatus) els.quickGenStatus.hidden = true;
+                }
+            }
+
+            if (els.sourceFileDropzone && els.sourceFileInput) {
+                bindDropZone(els.sourceFileDropzone, els.sourceFileInput, (fileList) => {
+                    const file = fileList && fileList[0];
+                    if (!file) return;
+                    if (!/\.(pdf|docx|txt)$/i.test(file.name)) {
+                        showToast("Please drop a .pdf, .docx, or .txt file");
+                        return;
+                    }
+                    state.activeProfessionKey = "";
+                    if (els.professionPills) {
+                        els.professionPills.forEach((p) => p.classList.remove("is-active"));
+                    }
+                    setUploadedSourceFile(file, "auto");
+                    buildFromSource({ file, professionKey: "" }).catch(() => {});
+                });
+            }
+
+            if (els.sourceFileClear) {
+                els.sourceFileClear.addEventListener("click", () => {
+                    setUploadedSourceFile(null);
+                    if (els.sourceFileInput) els.sourceFileInput.value = "";
+                });
+            }
+
+            if (els.professionPills) {
+                els.professionPills.forEach((pill) => {
+                    pill.addEventListener("click", () => {
+                        const key = pill.dataset.professionTemplate || "";
+                        state.activeProfessionKey = key;
+                        setUploadedSourceFile(null);
+                        if (els.sourceFileInput) els.sourceFileInput.value = "";
+                        els.professionPills.forEach((p) => p.classList.toggle("is-active", p === pill));
+                        buildFromSource({ file: null, professionKey: key }).catch(() => {});
+                    });
+                });
+            }
+
+            if (els.buildTemplateBtn) {
+                els.buildTemplateBtn.addEventListener("click", () => {
+                    buildFromSource().catch(() => {});
+                });
+            }
+
+            if (els.generateAbBtn) {
+                els.generateAbBtn.addEventListener("click", () => {
+                    const currentText = els.templateEditor ? els.templateEditor.value.trim() : "";
+                    buildFromSource({
+                        file: state.uploadedSourceFile,
+                        professionKey: currentText ? "" : state.activeProfessionKey,
+                        existingText: currentText,
+                        generateAb: true,
+                    }).catch(() => {});
                 });
             }
 
@@ -2694,11 +3077,11 @@
 
             if (els.quickGenerateBtn) {
                 els.quickGenerateBtn.addEventListener("click", async () => {
-                    let clientId = (els.quickClientSelect ? els.quickClientSelect.value : "") || state.clientId;
-                    if (!clientId && els.quickClientSelect && els.quickClientSelect.options.length > 1) {
-                        clientId = els.quickClientSelect.options[1].value;
-                        els.quickClientSelect.value = clientId;
-                        if (els.clientSelect) els.clientSelect.value = clientId;
+                    const activeClientSelect = els.clientSelect || els.quickClientSelect;
+                    let clientId = (activeClientSelect ? activeClientSelect.value : "") || state.clientId;
+                    if (!clientId && activeClientSelect && activeClientSelect.options.length > 1) {
+                        clientId = activeClientSelect.options[1].value;
+                        activeClientSelect.value = clientId;
                         await onStudioClientSelected(clientId);
                     }
                     if (!clientId) {
@@ -2789,30 +3172,35 @@
                         showInlineError(err.message || "Failed to generate Anschreiben");
                     } finally {
                         els.quickGenerateBtn.disabled = false;
-                        if (els.quickGenerateText) els.quickGenerateText.textContent = "Generate Anschreiben (AI)";
+                        if (els.quickGenerateText) els.quickGenerateText.textContent = "Generate with AI";
                         if (els.quickGenStatus) els.quickGenStatus.hidden = true;
                     }
                 });
             }
 
+            const handleSinglePdfDownload = () => {
+                if (state.livePreviewBlob) {
+                    const blobUrl = URL.createObjectURL(state.livePreviewBlob);
+                    const a = document.createElement("a");
+                    a.href = blobUrl;
+                    const cand = (els.quickCvName && els.quickCvName.textContent.trim()) || "Bewerber";
+                    const comp = (els.quickCompanyInput && els.quickCompanyInput.value.trim()) || "Unternehmen";
+                    a.download = `Anschreiben_${cand.replace(/\s+/g, "_")}_${comp.replace(/\s+/g, "_")}.pdf`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(blobUrl);
+                    showToast("PDF downloaded successfully!");
+                } else {
+                    generatePdfs().catch(() => {});
+                }
+            };
+
             if (els.quickDownloadPdfBtn) {
-                els.quickDownloadPdfBtn.addEventListener("click", () => {
-                    if (state.livePreviewBlob) {
-                        const blobUrl = URL.createObjectURL(state.livePreviewBlob);
-                        const a = document.createElement("a");
-                        a.href = blobUrl;
-                        const cand = (els.quickCvName && els.quickCvName.textContent.trim()) || "Bewerber";
-                        const comp = (els.quickCompanyInput && els.quickCompanyInput.value.trim()) || "Unternehmen";
-                        a.download = `Anschreiben_${cand.replace(/\s+/g, "_")}_${comp.replace(/\s+/g, "_")}.pdf`;
-                        document.body.appendChild(a);
-                        a.click();
-                        document.body.removeChild(a);
-                        URL.revokeObjectURL(blobUrl);
-                        showToast("📥 PDF downloaded successfully!");
-                    } else {
-                        generatePdfs().catch(() => {});
-                    }
-                });
+                els.quickDownloadPdfBtn.addEventListener("click", handleSinglePdfDownload);
+            }
+            if (els.previewDownloadBtn) {
+                els.previewDownloadBtn.addEventListener("click", handleSinglePdfDownload);
             }
 
             if (els.quickCopyTextBtn) {
@@ -2842,30 +3230,6 @@
                         previewPdf().catch(() => {});
                     }
                 });
-            }
-
-            async function loadAiStatus() {
-                if (!els.aiEnginePill) return;
-                try {
-                    const res = await fetch("/api/ai-status");
-                    if (res.ok) {
-                        const data = await res.json();
-                        if (data.status === "configured" && data.ai_connected) {
-                            const prov = (data.active_provider || "AI").toUpperCase();
-                            const model = data.active_model || "";
-                            els.aiEnginePill.textContent = `🤖 ${prov} (${model}) • Ready`;
-                            els.aiEnginePill.className = "as-ai-status-pill is-connected";
-                        } else {
-                            els.aiEnginePill.textContent = `⚠️ Fallback Template Mode`;
-                            els.aiEnginePill.className = "as-ai-status-pill is-offline";
-                        }
-                    }
-                } catch (_e) {
-                    if (els.aiEnginePill) {
-                        els.aiEnginePill.textContent = `⚠️ AI Engine Offline`;
-                        els.aiEnginePill.className = "as-ai-status-pill is-offline";
-                    }
-                }
             }
 
             async function executeRefineAction(action) {
@@ -3019,6 +3383,7 @@
 
             if (els.aiTemplatizeBtn) {
                 els.aiTemplatizeBtn.addEventListener("click", () => {
+                    if (els.moreAiMenu) els.moreAiMenu.open = false;
                     aiTemplatize().catch((error) => {
                         hideProgress();
                         showInlineError(error.message || "AI processing failed.");
@@ -3086,13 +3451,30 @@
             els.closeModalBtn.addEventListener("click", closePreview);
             els.closeFooterBtn.addEventListener("click", closePreview);
 
-            if (els.atsTailorBtn) els.atsTailorBtn.addEventListener("click", openAtsModal);
+            if (els.atsTailorBtn) {
+                els.atsTailorBtn.addEventListener("click", () => {
+                    if (els.moreAiMenu) els.moreAiMenu.open = false;
+                    openAtsModal();
+                });
+            }
             if (els.closeAtsModalBtn) els.closeAtsModalBtn.addEventListener("click", closeAtsModal);
             if (els.atsRunBtn) els.atsRunBtn.addEventListener("click", runAtsTailoring);
             if (els.atsInsertBtn) els.atsInsertBtn.addEventListener("click", insertTailoredBullets);
             if (els.atsCopyBtn) els.atsCopyBtn.addEventListener("click", copyTailoredBullets);
 
-            if (els.goldenHookBtn) els.goldenHookBtn.addEventListener("click", openGoldenHookModal);
+            if (els.goldenHookBtn) {
+                els.goldenHookBtn.addEventListener("click", () => {
+                    if (els.moreAiMenu) els.moreAiMenu.open = false;
+                    openGoldenHookModal();
+                });
+            }
+            if (els.moreAiMenu) {
+                document.addEventListener("click", (event) => {
+                    if (els.moreAiMenu.open && !els.moreAiMenu.contains(event.target)) {
+                        els.moreAiMenu.open = false;
+                    }
+                });
+            }
             if (els.closeGoldenHookModalBtn) els.closeGoldenHookModalBtn.addEventListener("click", closeGoldenHookModal);
             if (els.hookRunBtn) els.hookRunBtn.addEventListener("click", runGoldenHook);
             if (els.hookInsertBtn) els.hookInsertBtn.addEventListener("click", insertGoldenHook);
@@ -3156,7 +3538,10 @@
                 els.textWidthInput,
                 els.textHeightInput,
             ].forEach((inputEl) => {
-                inputEl?.addEventListener("input", scheduleLivePreviewUpdate);
+                inputEl?.addEventListener("input", () => {
+                    syncLayoutPresetState();
+                    scheduleLivePreviewUpdate();
+                });
             });
 
             els.templateEditor.addEventListener("input", () => {
@@ -3208,12 +3593,21 @@
                 });
             }
 
+            window.addEventListener("ausbildungDatasetsChanged", (event) => {
+                if (Array.isArray(event?.detail?.files)) {
+                    renderExportOptions(event.detail.files);
+                    exportOptionsLoaded = true;
+                }
+            });
+
             window.addEventListener("keydown", (event) => {
                 if (event.key === "Escape") {
                     closePreview();
                     closeAtsModal();
                     closeGoldenHookModal();
                     closeBgTemplatesModal();
+                    closeDesignDrawer();
+                    if (els.moreAiMenu) els.moreAiMenu.open = false;
                 }
             });
 
@@ -3230,6 +3624,7 @@
             }
             initialized = true;
             initDisplayMode();
+            setWorkMode(state.workMode);
             setLayoutInputs(defaultLayout);
             syncFilenameFormatDisplay("{{Unternehmen}}");
             loadActiveTemplateIntoEditor();
@@ -3261,6 +3656,7 @@
                         window.sessionStorage.removeItem("anschreiben:direct-session");
                         const directSession = JSON.parse(directSessionRaw);
                         if (directSession && directSession.session_id) {
+                            setWorkMode("bulk");
                             applyLoadedSession(directSession, directSession.display_name || "Direct from Search");
                             showToast(`⚡ ${directSession.row_count || directSession.preview?.length || 0} jobs loaded from search`);
                             return;
@@ -3268,12 +3664,32 @@
                     } catch (_) {}
                 }
 
-                const exportPromise = ensureExportOptionsLoaded(false)
+                const exportPromise = ensureExportOptionsLoaded(true)
+                    .then(() => {
+                        let pendingFilename = "";
+                        try {
+                            pendingFilename = String(window.sessionStorage.getItem("anschreiben:pending-filename") || "").trim();
+                            if (pendingFilename) {
+                                window.sessionStorage.removeItem("anschreiben:pending-filename");
+                            }
+                        } catch (_e) {}
+
+                        if (pendingFilename && els.exportSelect) {
+                            const hasOption = Array.from(els.exportSelect.options).some((opt) => opt.value === pendingFilename);
+                            if (hasOption) {
+                                els.exportSelect.value = pendingFilename;
+                                loadExportFilename(pendingFilename, true).catch(() => {});
+                                return true;
+                            }
+                        }
+                        return false;
+                    })
                     .catch((error) => {
                         showInlineError(error.message || "Export files could not be loaded.");
+                        return false;
                     })
-                    .finally(() => {
-                        if (dataSourceMode === "export-selector") {
+                    .then((loadedPending) => {
+                        if (!loadedPending && dataSourceMode === "export-selector") {
                             bootstrapCreateFromUrl().catch(() => {});
                         }
                     });

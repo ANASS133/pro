@@ -4,6 +4,7 @@ Manages in-memory and disk-persisted session data for cover letter generation an
 """
 
 import base64
+import json
 import logging
 import os
 import shutil
@@ -24,6 +25,7 @@ PDF_GENERATOR_RUNTIME_DIR = (Path("data") / "pdf_generator").resolve()
 PDF_GENERATOR_UPLOAD_DIR = PDF_GENERATOR_RUNTIME_DIR / "uploads"
 PDF_GENERATOR_TEMP_DIR = PDF_GENERATOR_RUNTIME_DIR / "temp"
 PDF_GENERATOR_OUTPUT_DIR = PDF_GENERATOR_RUNTIME_DIR / "generated_pdfs"
+EMAIL_TRANSFER_DIR = PDF_GENERATOR_RUNTIME_DIR / "transfers"
 EMAIL_CAMPAIGN_ASSET_DIR = (Path("data") / "campaign_assets").resolve()
 
 # Ensure runtime directories exist
@@ -32,12 +34,16 @@ for _dir in [
     PDF_GENERATOR_UPLOAD_DIR,
     PDF_GENERATOR_TEMP_DIR,
     PDF_GENERATOR_OUTPUT_DIR,
+    EMAIL_TRANSFER_DIR,
     EMAIL_CAMPAIGN_ASSET_DIR,
 ]:
     _dir.mkdir(parents=True, exist_ok=True)
 
 # Central in-memory PDF editor sessions
 _pdf_sessions: Dict[str, Dict] = {}
+
+# Central in-memory + disk-persisted email transfer sessions (shared across all modules)
+_email_transfer_sessions: Dict[str, Dict] = {}
 
 # Backend services cache (ExcelService, PDFService, TemplateService)
 _pdf_backend_services: Optional[Tuple[Any, Any, Any]] = None
@@ -202,3 +208,46 @@ def _restore_design_pdf_for_session(session_id: str, design_payload: Dict) -> st
     except Exception:
         return ""
     return str(target_path)
+
+
+def save_email_transfer_session(transfer_id: str, payload: Dict[str, Any]) -> None:
+    clean_id = secure_filename(str(transfer_id or "").strip())
+    if not clean_id:
+        return
+    _email_transfer_sessions[clean_id] = payload
+    target_path = EMAIL_TRANSFER_DIR / f"{clean_id}.json"
+    tmp_path = EMAIL_TRANSFER_DIR / f"{clean_id}.tmp.json"
+    try:
+        EMAIL_TRANSFER_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, target_path)
+    except Exception as exc:
+        logger.warning("Failed to persist email transfer session %s: %s", clean_id, exc)
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def get_email_transfer_session(transfer_id: str) -> Optional[Dict[str, Any]]:
+    clean_id = secure_filename(str(transfer_id or "").strip())
+    if not clean_id:
+        return None
+    cached = _email_transfer_sessions.get(clean_id)
+    if cached:
+        return cached
+    target_path = EMAIL_TRANSFER_DIR / f"{clean_id}.json"
+    if not target_path.is_file():
+        return None
+    try:
+        loaded = json.loads(target_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            _email_transfer_sessions[clean_id] = loaded
+            return loaded
+    except Exception as exc:
+        logger.warning("Failed to load email transfer session %s: %s", clean_id, exc)
+    return None

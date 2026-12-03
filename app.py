@@ -100,7 +100,13 @@ from services.job_store import job_store
 from services.ai_provider_manager import ai_manager
 from services.profession_intelligence import profession_intelligence
 from services.geographic_batching import geographic_batching
-from services.pdf_session_store import _pdf_sessions, PDF_LAYOUT_DEFAULTS
+from services.pdf_session_store import (
+    _pdf_sessions,
+    _email_transfer_sessions,
+    PDF_LAYOUT_DEFAULTS,
+    save_email_transfer_session,
+    get_email_transfer_session,
+)
 from services.search_state import search_cache, search_runs, search_runs_lock
 
 def create_app(config: Optional[Dict[str, Any]] = None) -> Flask:
@@ -208,9 +214,8 @@ PROGRESS_DIR = DATA_DIR / "progress"
 DOWNLOAD_EXPORT_DIR = DATA_DIR / "exports"
 
 _pdf_backend_services = None
-# _pdf_sessions imported from services.pdf_session_store
+# _pdf_sessions and _email_transfer_sessions imported from services.pdf_session_store
 _email_sender_default = None
-_email_transfer_sessions: Dict[str, Dict] = {}
 email_send_jobs_lock = threading.Lock()
 email_send_jobs: Dict[str, Dict] = {}
 parallel_scrape_jobs_lock = threading.Lock()
@@ -1418,6 +1423,7 @@ def _normalize_email_campaign(campaign: Dict) -> Optional[Dict]:
         "batch_pause_seconds": batch_pause_seconds,
         "anschreiben": anschreiben,
         "one_document": one_document,
+        "pdf_batch_folder": str(campaign.get("pdf_batch_folder") or "").strip(),
         "created_at": created_at,
         "updated_at": updated_at,
     }
@@ -1480,6 +1486,84 @@ def _campaign_progress(campaign: Dict) -> Dict:
     return {"total": total, "sent": sent_count, "remaining": remaining}
 
 
+def _count_campaign_existing_pdfs(rows: Iterable[Dict]) -> int:
+    count = 0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        raw_p = str(row.get("pdf_path") or "").strip()
+        if raw_p and os.path.isfile(raw_p):
+            count += 1
+    return count
+
+
+def _archive_campaign_personalized_pdfs(campaign_id: str, rows: List[Dict]) -> int:
+    safe_campaign_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(campaign_id or "").strip())
+    if not safe_campaign_id or not isinstance(rows, list):
+        return 0
+
+    archive_dir = (EMAIL_CAMPAIGN_ASSET_DIR / safe_campaign_id / "pdfs").resolve()
+    copied_by_src: Dict[str, Path] = {}
+    claimed_names: Dict[str, str] = {}
+    archived_count = 0
+
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        raw_pdf_path = str(row.get("pdf_path") or "").strip()
+        if not raw_pdf_path:
+            continue
+        src = Path(raw_pdf_path).expanduser()
+        if not src.exists() and not src.is_absolute():
+            src = Path.cwd() / src
+        if not src.is_file():
+            continue
+
+        try:
+            src_resolved = src.resolve()
+        except OSError:
+            src_resolved = src
+
+        try:
+            src_resolved.relative_to(archive_dir)
+            if not str(row.get("filename") or "").strip():
+                row["filename"] = src_resolved.name
+            archived_count += 1
+            continue
+        except ValueError:
+            pass
+
+        src_key = str(src_resolved)
+        dest = copied_by_src.get(src_key)
+        if dest is None:
+            raw_filename = Path(str(row.get("filename") or src_resolved.name)).name
+            if not raw_filename:
+                raw_filename = f"anschreiben_{idx + 1}.pdf"
+            if not raw_filename.lower().endswith(".pdf"):
+                raw_filename = f"{raw_filename}.pdf"
+
+            existing_src_for_name = claimed_names.get(raw_filename.lower())
+            if existing_src_for_name and existing_src_for_name != src_key:
+                stem = Path(raw_filename).stem
+                raw_filename = f"{stem}_{idx + 1}.pdf"
+
+            claimed_names[raw_filename.lower()] = src_key
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            dest = archive_dir / raw_filename
+            try:
+                shutil.copy2(src_resolved, dest)
+            except OSError as exc:
+                logger.warning("Could not archive campaign PDF %s -> %s: %s", src_resolved, dest, exc)
+                continue
+            copied_by_src[src_key] = dest
+
+        row["pdf_path"] = str(dest)
+        row["filename"] = str(row.get("filename") or "").strip() or dest.name
+        archived_count += 1
+
+    return archived_count
+
+
 def _list_saved_email_campaigns() -> List[Dict]:
     with _email_campaign_store_lock:
         store = _load_email_campaign_store_unlocked()
@@ -1487,6 +1571,7 @@ def _list_saved_email_campaigns() -> List[Dict]:
     summaries = []
     for campaign in store.get("campaigns", []):
         progress = _campaign_progress(campaign)
+        rows = campaign.get("rows") or []
         summaries.append(
             {
                 "id": campaign["id"],
@@ -1495,6 +1580,9 @@ def _list_saved_email_campaigns() -> List[Dict]:
                 "mode": campaign["mode"],
                 "sender_email": campaign.get("sender_email", ""),
                 "attachment_count": len(campaign.get("attachments") or []),
+                "personalized_pdf_count": _count_campaign_existing_pdfs(rows),
+                "has_app_password": bool(str(campaign.get("app_password") or "").strip()),
+                "one_document_enabled": bool((campaign.get("one_document") or {}).get("enabled")),
                 "has_anschreiben_data": _campaign_has_saved_anschreiben(campaign),
                 "created_at": campaign.get("created_at", ""),
                 "updated_at": campaign.get("updated_at", ""),
@@ -1528,7 +1616,18 @@ def _delete_saved_email_campaign(campaign_id: str) -> bool:
         if len(store["campaigns"]) == original_count:
             return False
         _save_email_campaign_store_unlocked(store)
-        return True
+
+    safe_campaign_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(campaign_id or "").strip())
+    if safe_campaign_id:
+        try:
+            assets_root = EMAIL_CAMPAIGN_ASSET_DIR.resolve()
+            candidate_dir = (EMAIL_CAMPAIGN_ASSET_DIR / safe_campaign_id).resolve()
+            candidate_dir.relative_to(assets_root)
+            if candidate_dir.is_dir():
+                shutil.rmtree(candidate_dir, ignore_errors=True)
+        except Exception:
+            pass
+    return True
 
 
 def _delete_saved_email_campaign_with_guard(campaign_id: str) -> Tuple[bool, str, int]:
@@ -1568,6 +1667,7 @@ def _save_new_email_campaign(
     attachments: Optional[List[Tuple[str, bytes, str]]] = None,
     anschreiben: Optional[Dict] = None,
     one_document: Optional[Dict] = None,
+    pdf_batch_folder: str = "",
     name: str = "",
 ) -> Dict:
     now = datetime.now().isoformat()
@@ -1583,7 +1683,7 @@ def _save_new_email_campaign(
             "name": (name or "").strip() or default_name,
             "full_name": full_name,
             "mode": mode,
-            "rows": list(rows),
+            "rows": copy.deepcopy(list(rows)),
             "attachments": list(attachments or []),
             "sent_indices": [],
             "sender_email": sender_email,
@@ -1599,12 +1699,15 @@ def _save_new_email_campaign(
             "batch_pause_seconds": batch_pause_seconds,
             "anschreiben": anschreiben or {},
             "one_document": one_document or {},
+            "pdf_batch_folder": pdf_batch_folder,
             "created_at": now,
             "updated_at": now,
         }
     )
     if not campaign:
         raise ValueError("Failed to create campaign payload")
+
+    _archive_campaign_personalized_pdfs(campaign_id, campaign["rows"])
 
     with _email_campaign_store_lock:
         store = _load_email_campaign_store_unlocked()
@@ -1640,32 +1743,90 @@ def _build_send_page_campaign_info(campaign: Dict) -> Dict:
     recipient_column = campaign.get("recipient_column") or "email"
     one_document = _normalize_one_document_config(campaign.get("one_document") or {})
     base_document = one_document.get("base_document") if isinstance(one_document, dict) else {}
+    pdf_count = _count_campaign_existing_pdfs(rows)
+
+    columns: List[str] = []
+    seen_cols: Set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ctx_source = (
+            row.get("context")
+            if campaign.get("mode") == "transfer" and isinstance(row.get("context"), dict)
+            else {k: v for k, v in row.items() if k not in {"pdf_path", "context"}}
+        )
+        if ctx_source:
+            for key in ctx_source.keys():
+                key_str = str(key).strip()
+                if key_str and key_str not in seen_cols:
+                    seen_cols.add(key_str)
+                    columns.append(key_str)
+            break
+    for base_col in ("email", "company"):
+        if base_col not in seen_cols:
+            seen_cols.add(base_col)
+            columns.append(base_col)
+    if pdf_count > 0 and "filename" not in seen_cols:
+        seen_cols.add("filename")
+        columns.append("filename")
 
     for idx, row in enumerate(rows):
         if idx in sent_set:
             continue
+        if not isinstance(row, dict):
+            continue
 
+        raw_pdf_path = str(row.get("pdf_path") or "").strip()
+        has_pdf = bool(raw_pdf_path and os.path.isfile(raw_pdf_path))
         if campaign.get("mode") == "transfer":
-            context = row.get("context") or {}
+            context = row.get("context") if isinstance(row.get("context"), dict) else {}
             recipient = _normalize_email(row.get("recipient"))
             company = str(row.get("company") or _extract_company_from_row(context) or "").strip()
-            filename = str(row.get("filename") or Path(str(row.get("pdf_path") or "")).name)
+            filename = str(row.get("filename") or (Path(raw_pdf_path).name if has_pdf else "")).strip() if has_pdf else ""
         else:
-            context = row if isinstance(row, dict) else {}
+            context = row
             recipient = _normalize_email(context.get(recipient_column))
             company = _extract_company_from_row(context)
-            filename = ""
+            filename = str(row.get("filename") or (Path(raw_pdf_path).name if has_pdf else "")).strip() if has_pdf else ""
+
+        clean_context = {}
+        for key, val in (context or {}).items():
+            if key in {"pdf_path", "context"}:
+                continue
+            clean_context[str(key)] = "" if val is None else val
 
         preview.append(
             {
                 "row_index": idx + 1,
+                "raw_row_index": idx,
                 "recipient": recipient or "N/A",
                 "company": company or "N/A",
-                "filename": filename or "N/A",
+                "filename": filename,
+                "has_pdf": has_pdf,
+                "context": clean_context,
             }
         )
-        if len(preview) >= 5:
+        if len(preview) >= 25:
             break
+
+    attachments_meta = []
+    for item in (campaign.get("attachments") or []):
+        if not isinstance(item, dict):
+            continue
+        att_size = 0
+        encoded = str(item.get("content_b64") or "").strip()
+        if encoded:
+            try:
+                att_size = len(base64.b64decode(encoded))
+            except Exception:
+                att_size = 0
+        attachments_meta.append(
+            {
+                "filename": item.get("filename", ""),
+                "mimetype": item.get("mimetype", ""),
+                "size": att_size,
+            }
+        )
 
     return {
         "id": campaign["id"],
@@ -1674,10 +1835,8 @@ def _build_send_page_campaign_info(campaign: Dict) -> Dict:
         "mode": campaign.get("mode", "upload"),
         "sender_email": campaign.get("sender_email", ""),
         "app_password": campaign.get("app_password", ""),
-        "attachments": [
-            {"filename": item.get("filename", ""), "mimetype": item.get("mimetype", "")}
-            for item in (campaign.get("attachments") or [])
-        ],
+        "has_app_password": bool(str(campaign.get("app_password") or "").strip()),
+        "attachments": attachments_meta,
         "recipient_column": campaign.get("recipient_column", "email"),
         "subject_template": campaign.get("subject_template", ""),
         "body_template": campaign.get("body_template", ""),
@@ -1687,6 +1846,9 @@ def _build_send_page_campaign_info(campaign: Dict) -> Dict:
         "last_limit": campaign.get("last_limit"),
         "batch_size": campaign.get("batch_size"),
         "batch_pause_seconds": campaign.get("batch_pause_seconds", 0),
+        "pdf_count": pdf_count,
+        "pdf_batch_folder": str(campaign.get("pdf_batch_folder") or ""),
+        "columns": columns,
         "one_document": {
             "enabled": bool(one_document.get("enabled")),
             "page": one_document.get("page") or 1,
@@ -5305,6 +5467,147 @@ def send_emails():
     return _render_app_shell("send-emails")
 
 
+def _resolve_generated_pdf_batch_dir(folder_name: str) -> Optional[Path]:
+    raw = str(folder_name or "").strip()
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw:
+        return None
+    base_dir = PDF_GENERATOR_OUTPUT_DIR.resolve()
+    try:
+        resolved = (base_dir / raw).resolve()
+        resolved.relative_to(base_dir)
+    except Exception:
+        return None
+    return resolved if resolved.is_dir() else None
+
+
+def _normalize_pdf_match_key(value: Any) -> str:
+    return re.sub(r"[^a-z0-9äöüß]+", "", str(value or "").strip().lower())
+
+
+def _build_batch_pdf_index(batch_dir: Path) -> Dict[str, Path]:
+    index: Dict[str, Path] = {}
+    if not batch_dir or not batch_dir.is_dir():
+        return index
+    for pdf_path in sorted(batch_dir.glob("*.pdf")):
+        if not pdf_path.is_file() or pdf_path.stat().st_size <= 0:
+            continue
+        stem = pdf_path.stem
+        index.setdefault(f"exact:{stem}", pdf_path)
+        index.setdefault(f"lower:{stem.lower()}", pdf_path)
+        norm = _normalize_pdf_match_key(stem)
+        if norm:
+            index.setdefault(f"norm:{norm}", pdf_path)
+    return index
+
+
+def _match_company_pdf_in_batch(
+    batch_dir: Path,
+    company_name: str,
+    pdf_index: Dict[str, Path],
+) -> Optional[Path]:
+    comp = str(company_name or "").strip()
+    if not comp or not pdf_index:
+        return None
+    sanitized = _sanitize_pdf_name(comp, "")
+    for candidate_key in (
+        f"exact:{sanitized}",
+        f"exact:{comp}",
+        f"lower:{sanitized.lower()}",
+        f"lower:{comp.lower()}",
+        f"norm:{_normalize_pdf_match_key(sanitized)}",
+        f"norm:{_normalize_pdf_match_key(comp)}",
+    ):
+        if candidate_key in pdf_index:
+            return pdf_index[candidate_key]
+    return None
+
+
+@app.route("/api/send-emails/generated-pdf-batches", methods=["GET"])
+def send_emails_generated_pdf_batches_api():
+    batches = []
+    if PDF_GENERATOR_OUTPUT_DIR.exists():
+        dirs = [d for d in PDF_GENERATOR_OUTPUT_DIR.iterdir() if d.is_dir()]
+        dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+        for d in dirs:
+            pdfs = sorted([p.name for p in d.glob("*.pdf") if p.is_file() and p.stat().st_size > 0])
+            if not pdfs:
+                continue
+            batches.append({
+                "folder": d.name,
+                "pdf_count": len(pdfs),
+                "modified_at": datetime.fromtimestamp(d.stat().st_mtime).strftime("%d.%m.%Y %H:%M"),
+                "sample_files": pdfs[:8],
+            })
+    return jsonify({"success": True, "batches": batches})
+
+
+@app.route("/api/send-emails/generated-pdf-batches/<folder>/files", methods=["GET"])
+def send_emails_generated_pdf_batch_files_api(folder: str):
+    batch_dir = _resolve_generated_pdf_batch_dir(folder)
+    if not batch_dir:
+        return jsonify({"success": False, "error": "PDF batch folder not found."}), 404
+    pdfs = sorted([p.name for p in batch_dir.glob("*.pdf") if p.is_file() and p.stat().st_size > 0])
+    return jsonify({
+        "success": True,
+        "folder": batch_dir.name,
+        "count": len(pdfs),
+        "files": pdfs,
+    })
+
+
+@app.route("/api/send-emails/preview-generated-pdf", methods=["GET"])
+def send_emails_preview_generated_pdf_api():
+    transfer_id = (request.args.get("transfer") or "").strip()
+    campaign_id = (request.args.get("campaign") or "").strip()
+    folder = (request.args.get("folder") or "").strip()
+    filename = (request.args.get("filename") or "").strip()
+    row_index_raw = request.args.get("row_index", "0")
+
+    target_path: Optional[Path] = None
+    try:
+        row_index = max(0, int(row_index_raw))
+    except ValueError:
+        row_index = 0
+
+    if transfer_id:
+        transfer_payload = get_email_transfer_session(transfer_id)
+        if transfer_payload:
+            rows = transfer_payload.get("rows") or []
+            if 0 <= row_index < len(rows):
+                raw_p = str(rows[row_index].get("pdf_path") or "").strip()
+                if raw_p:
+                    target_path = Path(raw_p)
+    elif campaign_id:
+        campaign = _get_saved_email_campaign(campaign_id)
+        if campaign:
+            rows = campaign.get("rows") or []
+            if 0 <= row_index < len(rows):
+                raw_p = str(rows[row_index].get("pdf_path") or "").strip()
+                if raw_p:
+                    target_path = Path(raw_p)
+    elif folder and filename:
+        batch_dir = _resolve_generated_pdf_batch_dir(folder)
+        safe_name = Path(filename).name
+        if batch_dir and safe_name and safe_name.lower().endswith(".pdf"):
+            try:
+                candidate = (batch_dir / safe_name).resolve()
+                candidate.relative_to(batch_dir.resolve())
+                if candidate.is_file():
+                    target_path = candidate
+            except Exception:
+                target_path = None
+
+    if not target_path or not target_path.is_file():
+        return jsonify({"error": "PDF file not found."}), 404
+
+    return send_file(
+        str(target_path),
+        mimetype="application/pdf",
+        as_attachment=False,
+        download_name=target_path.name,
+    )
+
+
 @app.route("/api/send-emails/campaigns", methods=["GET"])
 def send_emails_campaigns_api():
     transfer_id = (request.args.get("transfer") or "").strip()
@@ -5325,15 +5628,22 @@ def send_emails_campaigns_api():
                 _get_active_email_send_job_for_campaign(campaign_info["id"])
             )
     elif transfer_id:
-        payload = _email_transfer_sessions.get(transfer_id)
+        payload = get_email_transfer_session(transfer_id)
         if not payload:
             transfer_error = "Transfer session not found or expired."
         else:
             rows = payload.get("rows", [])
+            first_ctx = (rows[0].get("context") or {}) if rows and isinstance(rows[0], dict) else {}
+            columns = [str(k) for k in first_ctx.keys()]
+            for base_col in ("company", "email", "filename"):
+                if base_col not in columns:
+                    columns.append(base_col)
             transfer_info = {
                 "id": transfer_id,
                 "total_rows": len(rows),
-                "preview": rows[:5],
+                "pdf_count": sum(1 for r in rows if r.get("pdf_path")),
+                "columns": columns,
+                "preview": rows[:25],
                 "full_name": str(payload.get("full_name") or "").strip(),
                 "sender_email": str(payload.get("sender_email") or "").strip(),
                 "email_subject_template": str(payload.get("email_subject_template") or "").strip(),
@@ -5760,7 +6070,7 @@ def _execute_bulk_send(
         source_rows = list(campaign.get("rows") or [])
         campaign_mode = str(campaign.get("mode") or "upload")
     elif transfer_session_id:
-        payload_transfer = _email_transfer_sessions.get(transfer_session_id)
+        payload_transfer = get_email_transfer_session(transfer_session_id)
         if not payload_transfer:
             return {"success": False, "message": "Transfer-Sitzung nicht gefunden."}, 400
         source_rows = list(payload_transfer.get("rows", []))
@@ -5830,6 +6140,8 @@ def _execute_bulk_send(
             "message": "One Document Mode braucht ein Basis-PDF.",
         }, 400
 
+    pdf_batch_folder = str(payload.get("pdf_batch_folder") or "").strip()
+
     if not campaign:
         anschreiben = {}
         transient_design_pdf_path = ""
@@ -5875,6 +6187,7 @@ def _execute_bulk_send(
             attachments=attachments,
             anschreiben=anschreiben,
             one_document=one_document_config,
+            pdf_batch_folder=pdf_batch_folder,
         )
         campaign_id = campaign["id"]
         if campaign.get("anschreiben", {}).get("design_pdf_path"):
@@ -5897,6 +6210,27 @@ def _execute_bulk_send(
                     os.remove(transient_design_pdf_path)
                 except OSError:
                     pass
+    else:
+        campaign_id = campaign["id"]
+        campaign_rows = campaign.get("rows") or []
+        if pdf_batch_folder and (
+            pdf_batch_folder != str(campaign.get("pdf_batch_folder") or "").strip()
+            or _count_campaign_existing_pdfs(campaign_rows) == 0
+        ):
+            batch_dir = _resolve_generated_pdf_batch_dir(pdf_batch_folder)
+            if batch_dir:
+                pdf_index = _build_batch_pdf_index(batch_dir)
+                for row in campaign_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    row_ctx = row.get("context") if isinstance(row.get("context"), dict) else row
+                    company_name = str(row.get("company") or _extract_company_from_row(row_ctx) or "").strip()
+                    matched_pdf = _match_company_pdf_in_batch(batch_dir, company_name, pdf_index)
+                    if matched_pdf:
+                        row["pdf_path"] = str(matched_pdf)
+                        row["filename"] = matched_pdf.name
+                campaign["pdf_batch_folder"] = pdf_batch_folder
+        _archive_campaign_personalized_pdfs(campaign_id, campaign_rows)
 
     if campaign.get("mode") != "transfer":
         recipient_column = recipient_column or str(campaign.get("recipient_column") or "email")
@@ -5917,6 +6251,8 @@ def _execute_bulk_send(
     campaign["batch_pause_seconds"] = batch_pause_seconds
     campaign["recipient_column"] = recipient_column
     campaign["one_document"] = one_document_config
+    if pdf_batch_folder and not campaign.get("pdf_batch_folder"):
+        campaign["pdf_batch_folder"] = pdf_batch_folder
     if attachments:
         campaign["attachments"] = _serialize_campaign_attachments(attachments)
     campaign["updated_at"] = datetime.now().isoformat()
@@ -5929,12 +6265,28 @@ def _execute_bulk_send(
     if save_only:
         campaign = _update_saved_email_campaign(campaign)
         progress = _campaign_progress(campaign)
+        saved_pdf_count = _count_campaign_existing_pdfs(campaign.get("rows") or [])
+        saved_att_count = len(campaign.get("attachments") or [])
+        has_pw = bool(str(campaign.get("app_password") or "").strip())
+        saved_parts = []
+        if saved_pdf_count > 0:
+            saved_parts.append(f"{saved_pdf_count} personalisierte PDFs")
+        if saved_att_count > 0:
+            saved_parts.append(f"{saved_att_count} Anhaenge")
+        if has_pw:
+            saved_parts.append("App-Passwort")
+        if one_document_config.get("enabled"):
+            saved_parts.append("One Document Mode")
+        extras = f"\nGesichert: {', '.join(saved_parts)}." if saved_parts else ""
         return {
             "success": True,
             "campaign_id": campaign_id,
+            "pdf_count": saved_pdf_count,
+            "attachment_count": saved_att_count,
+            "has_app_password": has_pw,
             "message": (
                 "Vorlage im Dashboard gespeichert.\n"
-                f"Fortschritt: {progress['sent']}/{progress['total']} gesendet, {progress['remaining']} offen."
+                f"Fortschritt: {progress['sent']}/{progress['total']} gesendet, {progress['remaining']} offen.{extras}"
             ),
             "total": progress["total"],
             "processed": 0,
@@ -6429,6 +6781,10 @@ def _execute_bulk_send(
                         )
                     continue
                 row_attachments = [row_pdf_attachment] + attachments
+            elif str(row.get("pdf_path") or "").strip():
+                personalized_pdf, _pdf_err = _load_personalized_pdf_from_row(row, row_index)
+                if personalized_pdf:
+                    row_attachments = [personalized_pdf] + list(attachments)
 
             ok, msg = sender.send(to_email, subject, body, attachments=row_attachments)
             if ok:
@@ -6534,8 +6890,22 @@ def _build_bulk_payload_from_request() -> Dict:
             ),
         },
     }
+    pdf_batch_folder = (request.form.get("pdf_batch_folder") or "").strip()
+    payload["pdf_batch_folder"] = pdf_batch_folder
     if not campaign_id and not transfer_session_id:
-        payload["uploaded_rows"] = _load_bulk_rows_from_upload(request.files.get("data_file"))
+        uploaded_rows = _load_bulk_rows_from_upload(request.files.get("data_file"))
+        if pdf_batch_folder and uploaded_rows:
+            batch_dir = _resolve_generated_pdf_batch_dir(pdf_batch_folder)
+            if batch_dir:
+                pdf_index = _build_batch_pdf_index(batch_dir)
+                for row in uploaded_rows:
+                    if isinstance(row, dict) and not row.get("pdf_path"):
+                        company_name = _extract_company_from_row(row)
+                        matched_pdf = _match_company_pdf_in_batch(batch_dir, company_name, pdf_index)
+                        if matched_pdf:
+                            row["pdf_path"] = str(matched_pdf)
+                            row["filename"] = matched_pdf.name
+        payload["uploaded_rows"] = uploaded_rows
     return payload
 
 
@@ -6851,12 +7221,18 @@ def preview_bulk_upload_file():
 @app.route("/api/send-bulk/test-email", methods=["POST"])
 def send_test_email():
     try:
+        campaign_id = (request.form.get("campaign_id") or "").strip()
+        saved_campaign = _get_saved_email_campaign(campaign_id) if campaign_id else None
         sender_email = (request.form.get("sender_email") or "").strip()
         app_password = (request.form.get("app_password") or "").strip()
+        full_name = (request.form.get("full_name") or "").strip()
+        if saved_campaign:
+            sender_email = sender_email or str(saved_campaign.get("sender_email") or "").strip()
+            app_password = app_password or str(saved_campaign.get("app_password") or "").strip()
+            full_name = full_name or str(saved_campaign.get("full_name") or "").strip()
         test_recipient = (request.form.get("test_recipient") or sender_email).strip()
         subject = (request.form.get("subject_template") or "JobScout Test-E-Mail").strip()
         body = (request.form.get("body_template") or "Dies ist eine Test-E-Mail von JobScout.").strip()
-        full_name = (request.form.get("full_name") or "").strip()
 
         if not sender_email:
             return jsonify({"success": False, "message": "Bitte Absender-E-Mail angeben."}), 400
@@ -6881,6 +7257,8 @@ def send_test_email():
 
         sender = _get_email_sender_instance(sender_email, app_password)
         uploaded_attachments = _parse_uploaded_attachments(request.files.getlist("attachments"))
+        if not uploaded_attachments and saved_campaign:
+            uploaded_attachments = _deserialize_campaign_attachments(saved_campaign.get("attachments") or [])
         ok, msg = sender.send(test_recipient, rendered_subject, rendered_body, attachments=uploaded_attachments, validate=False)
         if not ok:
             return jsonify({"success": False, "message": f"Versand fehlgeschlagen: {msg}"}), 400
@@ -10248,20 +10626,23 @@ def prepare_email_transfer():
             "design_pdf": _read_binary_file_as_base64(session_data.get("design_pdf_path") or ""),
         }
 
-        _email_transfer_sessions[transfer_id] = {
-            "source_pdf_session_id": session_id,
-            "rows": transfer_rows,
-            "created_at": datetime.now().isoformat(),
-            "anschreiben_snapshot": anschreiben_snapshot,
-            "full_name": full_name,
-            "sender_email": sender_email,
-            "email_subject_template": generated_templates["subject"],
-            "email_body_template": generated_templates["body"],
-            "job_title": job_title,
-            "company": company_placeholder,
-            "application_summary": application_summary,
-            "application_data": application_data,
-        }
+        save_email_transfer_session(
+            transfer_id,
+            {
+                "source_pdf_session_id": session_id,
+                "rows": transfer_rows,
+                "created_at": datetime.now().isoformat(),
+                "anschreiben_snapshot": anschreiben_snapshot,
+                "full_name": full_name,
+                "sender_email": sender_email,
+                "email_subject_template": generated_templates["subject"],
+                "email_body_template": generated_templates["body"],
+                "job_title": job_title,
+                "company": company_placeholder,
+                "application_summary": application_summary,
+                "application_data": application_data,
+            },
+        )
 
         return jsonify(
             {

@@ -311,6 +311,27 @@
                                             </div>
                                         </div>
 
+                                        <!-- Personalized Anschreiben PDFs Card -->
+                                        <div class="cb-subcard cb-personalized-pdfs-card" id="cb-personalized-pdfs-card">
+                                            <div class="cb-subcard-head">
+                                                <div>
+                                                    <h4 class="cb-subcard-title">Personalized Anschreiben PDFs <span class="cb-badge cb-badge-neutral" id="cb-pdfs-status-pill">Checking...</span></h4>
+                                                    <p class="cb-subcard-sub">Per-company cover letter PDFs generated in Anschreiben Studio are attached automatically for each recipient.</p>
+                                                </div>
+                                                <button type="button" id="cb-refresh-pdf-batches-btn" class="cb-btn-ghost cb-btn-sm" title="Refresh generated PDF batches">Refresh</button>
+                                            </div>
+                                            <div id="cb-pdf-transfer-banner" class="cb-pdf-transfer-banner" hidden></div>
+                                            <div id="cb-pdf-batch-picker-row" class="cb-pdf-batch-row">
+                                                <select id="send-emails-pdf_batch_folder" name="pdf_batch_folder" class="cb-select">
+                                                    <option value="">None (do not attach personalized PDFs)</option>
+                                                </select>
+                                                <span id="cb-pdf-batch-match-summary" class="cb-helper-text"></span>
+                                            </div>
+                                            <div id="cb-personalized-pdfs-list" class="cb-attachments-list">
+                                                <span class="cb-attachments-empty">No generated Anschreiben PDFs linked yet.</span>
+                                            </div>
+                                        </div>
+
                                         <!-- Multiple Attachments Card -->
                                         <div class="cb-subcard">
                                             <div class="cb-subcard-head">
@@ -418,6 +439,10 @@
                                                     <span class="cb-preview-meta-tag">Subject:</span>
                                                     <strong id="cb-preview-subject-val" class="cb-preview-meta-val">No
                                                         subject entered yet</strong>
+                                                </div>
+                                                <div class="cb-preview-meta-row" id="cb-preview-attachments-row">
+                                                    <span class="cb-preview-meta-tag">Attachments:</span>
+                                                    <div id="cb-preview-attachments-val" class="cb-preview-attachments-val">No attachments</div>
                                                 </div>
                                                 <div class="cb-preview-divider"></div>
                                                 <div id="cb-preview-body-val" class="cb-preview-body-text">Rendered

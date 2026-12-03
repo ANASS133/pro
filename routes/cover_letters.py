@@ -35,6 +35,7 @@ from services.pdf_session_store import (
     _pdf_sessions,
     _read_binary_file_as_base64,
     _restore_design_pdf_for_session,
+    save_email_transfer_session,
 )
 from services.ai_provider_manager import ai_manager
 from services.cover_letter_engine import CoverLetterEngine
@@ -172,20 +173,54 @@ def _build_pdf_campaign_editor_session_payload(campaign_id: str) -> Tuple[Dict, 
     return payload, 200
 
 
+EXPORT_SEARCH_DIRS: List[Path] = [
+    Path("data") / "auto_extraction_exports",
+    Path("data") / "auto_extractions",
+    Path("data") / "exports",
+]
+
+
+def _resolve_export_file_path(filename: str) -> Optional[Path]:
+    raw_name = str(filename or "").strip()
+    if not raw_name or raw_name in (".", "..") or "/" in raw_name or "\\" in raw_name:
+        return None
+    basename = Path(raw_name).name
+    if not basename or basename in (".", ".."):
+        return None
+
+    candidates_names = [basename]
+    safe_name = secure_filename(basename)
+    if safe_name and safe_name not in candidates_names:
+        candidates_names.append(safe_name)
+
+    for folder in EXPORT_SEARCH_DIRS:
+        if not folder.exists():
+            continue
+        base_resolved = folder.resolve()
+        for candidate in candidates_names:
+            try:
+                resolved = (base_resolved / candidate).resolve()
+                resolved.relative_to(base_resolved)
+            except Exception:
+                continue
+            if resolved.is_file():
+                return resolved
+    return None
+
+
 def _build_pdf_export_file_session_payload(filename: str, application_id: str = "") -> Tuple[Dict, int]:
-    clean_fn = secure_filename(filename)
-    path = Path("data") / "auto_extractions" / clean_fn
-    if not path.exists():
-        path = Path("data") / "exports" / clean_fn
-    if not path.exists():
-        return {"error": f"Export-Datei {clean_fn} nicht gefunden."}, 404
+    path = _resolve_export_file_path(filename)
+    if not path:
+        return {"error": f"Export-Datei {filename} nicht gefunden."}, 404
     try:
-        if clean_fn.endswith(".csv"):
+        if path.suffix.lower() == ".csv":
             df = pd.read_csv(str(path)).fillna("")
         else:
             df = pd.read_excel(str(path)).fillna("")
         rows = df.to_dict(orient="records")
         payload = _create_pdf_session_from_rows(rows)
+        payload["filename"] = path.name
+        payload["display_name"] = _format_export_domain_name(path)
         return payload, 200
     except Exception as exc:
         return {"error": f"Fehler beim Laden der Datei: {exc}"}, 500
@@ -203,23 +238,85 @@ def _build_pdf_application_session_payload(application_payload: Dict, applicatio
     return payload, 200
 
 
+_EXPORT_ROW_COUNT_CACHE: Dict[Tuple[str, int, int], Optional[int]] = {}
+
+
+def _format_export_domain_name(file_path: Path) -> str:
+    stem = str(file_path.stem or "").strip()
+    stem = re.sub(r"^\d{8}_\d{6}_", "", stem)
+    stem = re.sub(r"_[a-f0-9]{6,10}$", "", stem, flags=re.IGNORECASE)
+    stem = re.sub(r"^ausbildung[_\s]+(als|zu|zum|zur)[_\s]+", "Ausbildung ", stem, flags=re.IGNORECASE)
+    clean = re.sub(r"[_\-]+", " ", stem).strip()
+    if not clean:
+        return file_path.name
+    return clean[0].upper() + clean[1:]
+
+
+def _count_export_rows_fast(file_path: Path, mtime_ns: int, size: int) -> Optional[int]:
+    cache_key = (str(file_path), mtime_ns, size)
+    if cache_key in _EXPORT_ROW_COUNT_CACHE:
+        return _EXPORT_ROW_COUNT_CACHE[cache_key]
+
+    count: Optional[int] = None
+    suffix = file_path.suffix.lower()
+    try:
+        if suffix == ".csv":
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
+                lines = sum(1 for _ in fh)
+            count = max(0, lines - 1)
+        elif suffix in (".xlsx", ".xlsm"):
+            import openpyxl
+            wb = openpyxl.load_workbook(str(file_path), read_only=True, data_only=True)
+            try:
+                ws = wb.active
+                max_row = ws.max_row
+                if max_row is None or int(max_row) <= 1:
+                    max_row = sum(1 for _ in ws.iter_rows(values_only=True))
+                count = max(0, int(max_row) - 1)
+            finally:
+                wb.close()
+        elif suffix == ".xls":
+            df = pd.read_excel(str(file_path))
+            count = int(len(df))
+    except Exception:
+        count = None
+
+    _EXPORT_ROW_COUNT_CACHE[cache_key] = count
+    return count
+
+
 def _list_auto_extraction_export_files() -> List[Dict[str, Any]]:
-    files = []
-    export_dirs = [Path("data") / "auto_extractions", Path("data") / "exports"]
-    for ed in export_dirs:
+    candidates: List[Tuple[int, Path, Any]] = []
+    seen_names: Set[str] = set()
+    for ed in EXPORT_SEARCH_DIRS:
         if not ed.exists():
             continue
         for p in ed.glob("*.*"):
-            if p.suffix.lower() in [".xlsx", ".xls", ".csv"]:
-                try:
-                    stat = p.stat()
-                    files.append({
-                        "filename": p.name,
-                        "size": stat.st_size,
-                        "updated_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
-                    })
-                except OSError:
-                    continue
+            if not p.is_file() or p.suffix.lower() not in (".xlsx", ".xls", ".csv"):
+                continue
+            if p.name in seen_names:
+                continue
+            try:
+                stat = p.stat()
+                seen_names.add(p.name)
+                candidates.append((stat.st_mtime_ns, p, stat))
+            except OSError:
+                continue
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    files: List[Dict[str, Any]] = []
+    for mtime_ns, p, stat in candidates:
+        row_count = _count_export_rows_fast(p, mtime_ns, stat.st_size)
+        files.append({
+            "filename": p.name,
+            "domain_name": _format_export_domain_name(p),
+            "row_count": row_count,
+            "row_count_display": row_count if row_count is not None else "N/A",
+            "modified_at": datetime.fromtimestamp(stat.st_mtime).strftime("%d.%m.%Y %H:%M"),
+            "size_kb": round(stat.st_size / 1024, 1),
+            "size": stat.st_size,
+            "updated_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        })
     return files
 
 
@@ -883,23 +980,134 @@ def pdf_generate_pdfs():
 def prepare_email_transfer():
     try:
         data = request.get_json(silent=True) or {}
-        session_id = data.get("session_id")
+        session_id = str(data.get("session_id") or "").strip()
         if not session_id or session_id not in _pdf_sessions:
             return jsonify({"error": "Session not found"}), 404
 
         session_data = _pdf_sessions[session_id]
-        records = session_data.get("generated_records", [])
-        transfer_ready = [
-            r for r in records
-            if _is_valid_email(r.get("recipient"))
-            and r.get("pdf_path")
-            and os.path.exists(r.get("pdf_path"))
-        ]
+        records = list(session_data.get("generated_records") or [])
+        if not records:
+            return jsonify({"error": "No generated PDFs found. Generate PDFs first."}), 400
+
+        transfer_rows = []
+        skipped = 0
+        for item in records:
+            recipient = _extract_email_from_row({"email": item.get("recipient")}) or str(item.get("recipient") or "").strip()
+            pdf_path = str(item.get("pdf_path") or "").strip()
+            if (
+                not _is_valid_email(recipient)
+                or not pdf_path
+                or not os.path.exists(pdf_path)
+                or os.path.getsize(pdf_path) <= 0
+            ):
+                skipped += 1
+                continue
+
+            context = dict(item.get("context") or {})
+            company_name = str(
+                item.get("company")
+                or _extract_company_from_row(context)
+                or ""
+            ).strip()
+            if not company_name:
+                skipped += 1
+                continue
+
+            filename = str(item.get("filename") or "").strip()
+            if not filename:
+                filename = f"{_sanitize_pdf_name(company_name, f'firma_{len(transfer_rows) + 1}')}.pdf"
+            elif not filename.lower().endswith(".pdf"):
+                filename = f"{filename}.pdf"
+
+            context.setdefault("email", recipient)
+            context.setdefault("company", company_name)
+            context.setdefault("Unternehmen", company_name)
+            context.setdefault("Firma", company_name)
+
+            transfer_rows.append({
+                "recipient": recipient,
+                "company": company_name,
+                "pdf_path": pdf_path,
+                "filename": filename or Path(pdf_path).name,
+                "context": context,
+            })
+
+        if not transfer_rows:
+            return jsonify({"error": "No transferable rows with valid email and PDF."}), 400
+
+        application_summary = dict(session_data.get("application_summary") or {})
+        application_data = dict(session_data.get("application_data") or {})
+        job_title = str(
+            application_summary.get("bereich")
+            or application_summary.get("job_title")
+            or application_data.get("bereich")
+            or application_data.get("job_title")
+            or session_data.get("job_title")
+            or ""
+        ).strip()
+        full_name = str(
+            session_data.get("client_name")
+            or application_summary.get("full_name")
+            or application_data.get("full_name")
+            or ""
+        ).strip()
+        sender_email = str(
+            application_summary.get("email")
+            or application_data.get("email")
+            or ""
+        ).strip()
+
+        role_label = job_title or "{{title}}"
+        sig_label = full_name or "{{full_name}}"
+        generated_templates = {
+            "subject": f"Bewerbung um einen Ausbildungsplatz als {role_label} – {{{{company}}}} – {{{{city}}}}",
+            "body": (
+                "{{anrede}}\n\n"
+                f"mit großem Interesse bewerbe ich mich bei {{{{company}}}} in {{{{city}}}} um eine Stelle als {role_label}.\n\n"
+                "Im Anhang finden Sie mein personalisiertes Anschreiben sowie meine Bewerbungsunterlagen.\n\n"
+                "Über eine Einladung zu einem persönlichen Gespräch freue ich mich sehr.\n\n"
+                "Mit freundlichen Grüßen\n"
+                f"{sig_label}"
+            ),
+        }
+
+        anschreiben_snapshot = {
+            "templates": list(session_data.get("templates") or [session_data.get("template") or ""]),
+            "active_template_index": int(session_data.get("active_template_index") or 0),
+            "layout_options": _normalize_pdf_layout_options(session_data.get("layout_options") or {}),
+            "filename_format": str(session_data.get("filename_format") or "{{Unternehmen}}"),
+            "design_pdf": _read_binary_file_as_base64(session_data.get("design_pdf_path") or ""),
+        }
+
+        transfer_id = str(uuid.uuid4())
+        save_email_transfer_session(
+            transfer_id,
+            {
+                "source_pdf_session_id": session_id,
+                "output_folder": str(session_data.get("last_generated_output_dir") or ""),
+                "rows": transfer_rows,
+                "created_at": datetime.now().isoformat(),
+                "anschreiben_snapshot": anschreiben_snapshot,
+                "full_name": full_name,
+                "sender_email": sender_email,
+                "email_subject_template": generated_templates["subject"],
+                "email_body_template": generated_templates["body"],
+                "job_title": job_title,
+                "company": "{{company}}",
+                "application_summary": application_summary,
+                "application_data": application_data,
+            },
+        )
+
         return jsonify({
             "success": True,
             "session_id": session_id,
-            "transfer_count": len(transfer_ready),
-            "records": transfer_ready,
+            "transfer_id": transfer_id,
+            "transfer_count": len(transfer_rows),
+            "rows": len(transfer_rows),
+            "skipped": skipped,
+            "redirect_url": f"/send-emails?transfer={transfer_id}",
+            "records": transfer_rows,
         })
     except Exception as exc:
         return jsonify({"error": str(exc)}), 500
@@ -1015,13 +1223,22 @@ def ai_templatize():
 @cover_letters_bp.route("/api/ai-status", methods=["GET"])
 def api_ai_status():
     """Returns real-time status and active configuration of the AI engine."""
-    provider = ai_manager.get_active_provider()
-    model = ai_manager.get_active_model()
-    is_configured = ai_manager.is_configured()
+    config = getattr(ai_manager, "config", {}) or {}
+    provider = str(config.get("primary_provider") or "openai")
+    model = (
+        str(config.get("openai_model") or "gpt-4o-mini")
+        if provider == "openai"
+        else str(config.get("gemini_model") or "gemini-2.5-flash")
+    )
+    ai_attr = getattr(ai_manager, "is_configured", False)
+    is_configured = bool(ai_attr() if callable(ai_attr) else ai_attr)
 
     return jsonify({
+        "success": True,
         "is_configured": is_configured,
+        "ai_connected": is_configured,
         "primary_provider": provider,
+        "active_provider": provider,
         "active_model": model,
         "status": "connected" if is_configured else "offline",
         "description": f"AI Engine: {provider.upper()} ({model})",
@@ -1150,4 +1367,685 @@ def api_ai_refine_anschreiben():
 
     except Exception as exc:
         logger.error("api_ai_refine_anschreiben error: %s", exc)
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Drop & Go: Profession Templates & Source-to-Bulk-Template Builder
+# ---------------------------------------------------------------------------
+
+PROFESSION_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    "fachinformatiker": {
+        "key": "fachinformatiker",
+        "label": "Fachinformatiker",
+        "variants": [
+            {
+                "name": "Klassisch",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung um einen Ausbildungsplatz als {{Position}}\n\n"
+                    "{{salutation}}\n\n"
+                    "moderne IT-Infrastrukturen und praxisnahe Softwareentwicklung bei {{Unternehmen}} machen Ihre ausgeschriebene Ausbildung als {{Position}} in {{Ort}} besonders spannend für mich. "
+                    "Bereits durch eigene Projekte in Python, Webentwicklung und Datenbanken habe ich gelernt, technische Probleme strukturiert zu analysieren und sauber umzusetzen.\n\n"
+                    "Im Arbeitsalltag überzeuge ich durch analytisches Denken, schnelle Auffassungsgabe und sorgfältiges Arbeiten im Team. "
+                    "Gerne möchte ich mein Engagement und meine Lernbereitschaft ab sofort bei {{Unternehmen}} einbringen.\n\n"
+                    "Über eine Einladung zu einem persönlichen Gespräch freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Modern & Direkt",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung: {{Position}} bei {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "sauberer Code, verlässliche Systeme und kontinuierliches Lernen – genau deshalb bewerbe ich mich um die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "In praktischen Übungen habe ich erste Anwendungen entwickelt, APIs getestet und den sicheren Umgang mit Linux und Git trainiert.\n\n"
+                    "Was ich mitbringe: hohe Eigeninitiative, ausgeprägtes technisches Verständnis und Motivation, Verantwortung in echten Kunden- und Teamprojekten zu übernehmen.\n\n"
+                    "Lassen Sie uns im persönlichen Gespräch herausfinden, wie ich Ihr IT-Team tatkräftig unterstützen kann.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Praxisorientiert",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Ausbildung als {{Position}} – Ihre Ausschreibung in {{Ort}}\n\n"
+                    "{{salutation}}\n\n"
+                    "für die ausgeschriebene Ausbildungsstelle als {{Position}} bei {{Unternehmen}} bringe ich praktische IT-Grundlagen sowie große Freude an der Fehlersuche und Prozessoptimierung mit. "
+                    "Mir ist wichtig, nicht nur Theorie zu lernen, sondern früh aktiv zum Tagesgeschäft Ihres Teams beizutragen.\n\n"
+                    "Zuverlässigkeit, Geduld bei komplexen Aufgabenstellungen und klare Kommunikation zeichnen meine Arbeitsweise aus.\n\n"
+                    "Ich freue mich sehr auf die Gelegenheit, Sie persönlich zu überzeugen.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+        ],
+    },
+    "verkaeufer": {
+        "key": "verkaeufer",
+        "label": "Verkäufer / Einzelhandel",
+        "variants": [
+            {
+                "name": "Klassisch",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung um einen Ausbildungsplatz als {{Position}}\n\n"
+                    "{{salutation}}\n\n"
+                    "freundliche Beratung und ein ansprechendes Einkaufserlebnis sind im Einzelhandel entscheidend – genau das motiviert mich für eine Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Der tägliche Umgang mit Menschen, ein gepflegtes Warenbild und serviceorientiertes Arbeiten machen mir großen Spaß.\n\n"
+                    "Ich bin zuverlässig, belastbar und packe im Team sowie an der Kasse und bei der Warenpräsentation tatkräftig mit an.\n\n"
+                    "Über die Einladung zu einem persönlichen Kennenlernen freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Modern & Direkt",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung als {{Position}} in {{Ort}}\n\n"
+                    "{{salutation}}\n\n"
+                    "offene Kommunikation und Begeisterung für den Kundenkontakt zeichnen mich aus – deshalb möchte ich meine Ausbildung als {{Position}} bei {{Unternehmen}} absolvieren. "
+                    "Guter Service bedeutet für mich, aufmerksam zuzuhören und passende Lösungen für jeden Kunden zu finden.\n\n"
+                    "Pünktlichkeit, Teamgeist und ein freundliches Auftreten sind für mich selbstverständlich.\n\n"
+                    "Gerne überzeuge ich Sie bei einem Gespräch oder Probearbeitstag persönlich.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Praxisorientiert",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Ausbildung als {{Position}} bei {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "auf dem Weg zur Fachkraft im Handel suche ich bei {{Unternehmen}} in {{Ort}} einen Ausbildungsbetrieb, in dem Teamarbeit und Kundenorientierung täglich gelebt werden. "
+                    "Ordnung auf der Verkaufsfläche, sorgfältige Kassenabwicklung und aktive Kundenansprache liegen mir besonders.\n\n"
+                    "Auch in stressigen Stoßzeiten behalte ich den Überblick und bleibe stets höflich und hilfsbereit.\n\n"
+                    "Ich freue mich sehr auf Ihre Rückmeldung und ein persönliches Gespräch.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+        ],
+    },
+    "hotelfachmann": {
+        "key": "hotelfachmann",
+        "label": "Hotelfachmann / Gastronomie",
+        "variants": [
+            {
+                "name": "Klassisch",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung um einen Ausbildungsplatz als {{Position}}\n\n"
+                    "{{salutation}}\n\n"
+                    "erstklassige Gastfreundschaft und herzlicher Service stehen für mich an erster Stelle – deshalb bewerbe ich mich um die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Die Vielseitigkeit zwischen Empfang, Service, Housekeeping und Veranstaltungsplanung fasziniert mich sehr.\n\n"
+                    "Mit meinem freundlichen Auftreten, Fremdsprachenkenntnissen und hoher Flexibilität möchte ich dazu beitragen, dass sich Ihre Gäste rundum wohlfühlen.\n\n"
+                    "Über ein persönliches Vorstellungsgespräch freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Modern & Direkt",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung: {{Position}} bei {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "Gastgeber aus Leidenschaft zu werden ist mein Ziel, und bei {{Unternehmen}} in {{Ort}} möchte ich genau das als {{Position}} von der Pike auf lernen. "
+                    "Ich liebe dynamische Abläufe, arbeite gerne im Team und behalte auch bei hohem Gästeaufkommen ein Lächeln.\n\n"
+                    "Sorgfalt, Zuverlässigkeit und Begeisterung für die Hotellerie bringe ich ab dem ersten Tag mit.\n\n"
+                    "Ich freue mich darauf, Sie persönlich kennenzulernen.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Praxisorientiert",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Ausbildung als {{Position}} – {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "organisatorisches Geschick, aufmerksamer Gästeservice und Freude an internationaler Kommunikation motivieren mich für die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Schicht- und Wochenenddienste sehe ich als spannenden Teil einer lebendigen Branche.\n\n"
+                    "Gerne lerne ich alle Abteilungen Ihres Hauses mit vollem Einsatz kennen.\n\n"
+                    "Über eine Einladung zum Gespräch freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+        ],
+    },
+    "pflegefachmann": {
+        "key": "pflegefachmann",
+        "label": "Pflegefachmann / Gesundheit",
+        "variants": [
+            {
+                "name": "Klassisch",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung um einen Ausbildungsplatz als {{Position}}\n\n"
+                    "{{salutation}}\n\n"
+                    "Menschen mit Empathie, Geduld und fachlicher Kompetenz zu unterstützen ist meine Motivation für die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Die Verbindung aus medizinischem Wissen und menschlicher Zuwendung macht diesen Beruf für mich besonders wertvoll.\n\n"
+                    "Ich arbeite ruhig, verantwortungsbewusst und schätze die enge Zusammenarbeit im Pflegeteam.\n\n"
+                    "Über die Möglichkeit eines persönlichen Gesprächs freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Modern & Direkt",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung: {{Position}} bei {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "einen Beruf mit echtem Sinn und Verantwortung zu ergreifen – das ist mein Antrieb für die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Einfühlungsvermögen, Verlässlichkeit und Lernbereitschaft bilden die Basis meines Handelns.\n\n"
+                    "Auch in herausfordernden Situationen bleibe ich geduldig, respektvoll und aufmerksam.\n\n"
+                    "Gerne stelle ich mich Ihnen persönlich vor.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Praxisorientiert",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Ausbildung als {{Position}} in {{Ort}}\n\n"
+                    "{{salutation}}\n\n"
+                    "für die generalistische Ausbildung als {{Position}} bei {{Unternehmen}} bringe ich hohe soziale Kompetenz, körperliche Belastbarkeit und große Lernfreude mit. "
+                    "Eine sorgfältige Dokumentation sowie ein wertschätzender Umgang mit Bewohnern und Patienten sind für mich selbstverständlich.\n\n"
+                    "Ich freue mich sehr darauf, Ihr Team kennenzulernen.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+        ],
+    },
+    "mechatroniker": {
+        "key": "mechatroniker",
+        "label": "Mechatroniker / Technik",
+        "variants": [
+            {
+                "name": "Klassisch",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung um einen Ausbildungsplatz als {{Position}}\n\n"
+                    "{{salutation}}\n\n"
+                    "die Kombination aus Mechanik, Elektronik und moderner Steuerungstechnik begeistert mich – genau deshalb bewerbe ich mich um die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Technisches Verständnis, handwerkliches Geschick und präzises Arbeiten zählen zu meinen Stärken.\n\n"
+                    "Gerne möchte ich meine Sorgfalt und Neugier in Ihrer Werkstatt und bei Montageeinsätzen unter Beweis stellen.\n\n"
+                    "Über eine Einladung zum Vorstellungsgespräch freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Modern & Direkt",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung: {{Position}} bei {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "Anlagen verstehen, warten und optimieren – genau dafür möchte ich bei {{Unternehmen}} in {{Ort}} die Ausbildung als {{Position}} starten. "
+                    "Ich arbeite konzentriert nach technischen Plänen und habe Freude daran, Fehler systematisch einzugrenzen und zu beheben.\n\n"
+                    "Teamgeist, Sicherheitsbewusstsein und Pünktlichkeit sind für mich selbstverständlich.\n\n"
+                    "Ich freue mich auf ein persönliches Kennenlernen.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Praxisorientiert",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Ausbildung als {{Position}} – {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "für den Ausbildungsberuf {{Position}} bei {{Unternehmen}} in {{Ort}} bringe ich solides technisches Interesse, Geschick im Umgang mit Werkzeugen und hohe Lernbereitschaft mit. "
+                    "Qualität und sauberes Arbeiten stehen bei mir stets im Vordergrund.\n\n"
+                    "Über die Gelegenheit zu einem Gespräch oder Praktikum freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+        ],
+    },
+    "kaufmann": {
+        "key": "kaufmann",
+        "label": "Kaufmann / Büro",
+        "variants": [
+            {
+                "name": "Klassisch",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung um einen Ausbildungsplatz als {{Position}}\n\n"
+                    "{{salutation}}\n\n"
+                    "strukturierte Organisation, kaufmännische Prozesse und professionelle Kommunikation liegen mir besonders – deshalb bewerbe ich mich um eine Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Der sichere Umgang mit MS Office sowie sorgfältiges, termintreues Arbeiten gehören zu meinen Stärken.\n\n"
+                    "Gerne unterstütze ich Ihr Team engagiert in allen organisatorischen und kaufmännischen Abläufen.\n\n"
+                    "Über ein persönliches Vorstellungsgespräch freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Modern & Direkt",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung: {{Position}} bei {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "Zahlen, Kundenkontakt und digitale Büroorganisation verbinden – genau das reizt mich an der Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Ich arbeite eigenständig, denke mit und kommuniziere freundlich sowie präzise.\n\n"
+                    "Zuverlässigkeit und Diskretion sind für mich im Büroalltag selbstverständlich.\n\n"
+                    "Ich freue mich darauf, mich Ihnen persönlich vorzustellen.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Praxisorientiert",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Ausbildung als {{Position}} in {{Ort}}\n\n"
+                    "{{salutation}}\n\n"
+                    "bei {{Unternehmen}} möchte ich als {{Position}} lernen, wie moderne Unternehmensprozesse effizient gesteuert werden. "
+                    "Ordentliche Dokumentenführung, Auftragsbearbeitung und freundlicher Kontakt zu Kunden und Partnern machen mir große Freude.\n\n"
+                    "Über eine Einladung zum Gespräch freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+        ],
+    },
+    "allgemein": {
+        "key": "allgemein",
+        "label": "Ausbildung Allgemein",
+        "variants": [
+            {
+                "name": "Klassisch",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung um einen Ausbildungsplatz als {{Position}}\n\n"
+                    "{{salutation}}\n\n"
+                    "mit großem Engagement bewerbe ich mich bei {{Unternehmen}} in {{Ort}} um einen Ausbildungsplatz als {{Position}}. "
+                    "Ich suche ein Unternehmen, bei dem ich Praxiswissen fundiert erlernen und mich langfristig entwickeln kann.\n\n"
+                    "Zuverlässigkeit, schnelle Auffassungsgabe und Teamfähigkeit zeichnen meine Arbeitsweise aus. "
+                    "Gerne bringe ich meine Motivation ab sofort aktiv in Ihren Betrieb ein.\n\n"
+                    "Über eine Einladung zu einem persönlichen Vorstellungsgespräch freue ich mich sehr.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Modern & Direkt",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Bewerbung: {{Position}} bei {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "praktisch anpacken, Neues lernen und im Team Verantwortung übernehmen – genau das ist mein Ziel für die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}}. "
+                    "Ich bin pünktlich, wissbegierig und stelle mich gerne neuen Aufgaben.\n\n"
+                    "Gerne zeige ich Ihnen in einem persönlichen Gespräch, warum ich gut in Ihr Team passe.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+            {
+                "name": "Praxisorientiert",
+                "text": (
+                    "{{Unternehmen}}\n{{Ort}}\n\n"
+                    "{{Ort}}, den {{heutigenDatum}}\n\n"
+                    "Ausbildung als {{Position}} – {{Unternehmen}}\n\n"
+                    "{{salutation}}\n\n"
+                    "für die Ausbildung als {{Position}} bei {{Unternehmen}} in {{Ort}} bringe ich hohe Lernbereitschaft, Sorgfalt und Freude an der Zusammenarbeit im Team mit. "
+                    "Mein Anspruch ist es, Aufgaben zuverlässig und Schritt für Schritt eigenständig umzusetzen.\n\n"
+                    "Ich freue mich sehr auf Ihre Rückmeldung und ein persönliches Kennenlernen.\n\n"
+                    "Mit freundlichen Grüßen"
+                ),
+            },
+        ],
+    },
+}
+
+
+def _extract_uploaded_document_text(file_storage) -> str:
+    """Extracts plain text from an uploaded .pdf, .docx, or .txt file."""
+    filename = str(getattr(file_storage, "filename", "") or "").lower()
+    raw = file_storage.read()
+    if not raw:
+        return ""
+
+    if filename.endswith(".pdf"):
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(raw))
+        chunks = []
+        for page in reader.pages[:4]:
+            txt = (page.extract_text() or "").strip()
+            if txt:
+                chunks.append(txt)
+        return "\n\n".join(chunks)[:6000].strip()
+
+    if filename.endswith(".docx"):
+        import zipfile
+        import xml.etree.ElementTree as ET
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        paragraphs = []
+        for p in root.iter():
+            if p.tag.endswith("}p"):
+                texts = [t.text for t in p.iter() if t.tag.endswith("}t") and t.text]
+                line = "".join(texts).strip()
+                if line:
+                    paragraphs.append(line)
+        return "\n".join(paragraphs)[:6000].strip()
+
+    return raw.decode("utf-8", errors="replace")[:6000].strip()
+
+
+def _detect_document_kind(text: str, explicit_kind: str = "auto") -> str:
+    kind = str(explicit_kind or "auto").strip().lower()
+    if kind in ("cv", "anschreiben"):
+        return kind
+    lower = text.lower()
+    anschreiben_score = sum(
+        1 for kw in ("sehr geehrte", "mit freundlichen grüßen", "mit freundlichen gruessen", "bewerbung als", "bewerbung um")
+        if kw in lower
+    )
+    cv_score = sum(
+        1 for kw in ("lebenslauf", "berufserfahrung", "schulbildung", "ausbildung & studium", "sprachkenntnisse", "edv-kenntnisse", "kenntnisse")
+        if kw in lower
+    )
+    if anschreiben_score >= 2 and cv_score < 2:
+        return "anschreiben"
+    if anschreiben_score >= 1 and cv_score == 0:
+        return "anschreiben"
+    return "cv"
+
+
+def _extract_applicant_info_from_text(text: str) -> Dict[str, str]:
+    email_match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text or "")
+    phone_match = re.search(r"(?:\+?\d[\d\s\-/()]{7,18}\d)", text or "")
+    name = ""
+    for line in (text or "").splitlines()[:8]:
+        cleaned = re.sub(r"^(lebenslauf|curriculum vitae|bewerbung|persönliche daten)\s*:?\s*", "", line.strip(), flags=re.IGNORECASE)
+        if not cleaned or "@" in cleaned or any(ch.isdigit() for ch in cleaned):
+            continue
+        words = cleaned.split()
+        if 2 <= len(words) <= 4 and all(len(w) >= 2 for w in words):
+            name = cleaned
+            break
+    return {
+        "name": name,
+        "email": email_match.group(0) if email_match else "",
+        "phone": phone_match.group(0).strip() if phone_match else "",
+    }
+
+
+def _match_profession_key(hint: str) -> str:
+    lower = str(hint or "").lower()
+    if any(k in lower for k in ("informatik", "software", "entwickler", "it-", "systemintegration", "anwendungsentwicklung", "python", "java")):
+        return "fachinformatiker"
+    if any(k in lower for k in ("verkäufer", "verkaeufer", "einzelhandel", "kassierer", "handel")):
+        return "verkaeufer"
+    if any(k in lower for k in ("hotel", "gastro", "koch", "restaurant", "kellner")):
+        return "hotelfachmann"
+    if any(k in lower for k in ("pflege", "medizin", "gesundheit", "kranken", "altenpflege")):
+        return "pflegefachmann"
+    if any(k in lower for k in ("mechatronik", "elektron", "mechanik", "kfz", "industrie", "technik", "kälte")):
+        return "mechatroniker"
+    if any(k in lower for k in ("kaufmann", "kauffrau", "büro", "buero", "verwaltung", "spedition")):
+        return "kaufmann"
+    return "allgemein"
+
+
+def _parse_ab_variations_json(raw_text: str) -> Optional[List[Dict[str, str]]]:
+    cleaned = str(raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        try:
+            parsed = json.loads(cleaned[start:end + 1])
+        except Exception:
+            return None
+
+    items = parsed.get("variations") if isinstance(parsed, dict) else parsed
+    if not isinstance(items, list):
+        return None
+    valid: List[Dict[str, str]] = []
+    for idx, item in enumerate(items[:3]):
+        if isinstance(item, dict) and str(item.get("text") or "").strip():
+            valid.append({
+                "name": str(item.get("name") or f"Variante {idx + 1}").strip(),
+                "text": str(item.get("text") or "").strip(),
+            })
+    return valid if len(valid) >= 2 else None
+
+
+def _templatize_letter_deterministic(raw_text: str) -> str:
+    text = str(raw_text or "").strip()
+    if not text:
+        return PROFESSION_TEMPLATES["allgemein"]["variants"][0]["text"]
+    text = re.sub(r"Sehr geehrte[^\n,]*,", "{{salutation}}", text, count=1, flags=re.IGNORECASE)
+    text = re.sub(r"\b\d{1,2}\.\d{1,2}\.\d{4}\b", "{{heutigenDatum}}", text)
+    if "{{salutation}}" not in text:
+        text = "{{Unternehmen}}\n{{Ort}}\n\n{{Ort}}, den {{heutigenDatum}}\n\nBewerbung als {{Position}}\n\n{{salutation}}\n\n" + text
+    if "{{Unternehmen}}" not in text:
+        text = text.replace("Ihr Unternehmen", "{{Unternehmen}}").replace("Ihrem Unternehmen", "{{Unternehmen}}")
+    if "{{Unternehmen}}" not in text:
+        text = "{{Unternehmen}}\n{{Ort}}\n\n" + text
+    return text
+
+
+def _build_deterministic_bulk_templates(
+    detected_type: str,
+    source_text: str,
+    profession_key: str,
+    profession_hint: str,
+    applicant: Dict[str, str],
+    generate_ab: bool,
+) -> Tuple[List[str], List[str]]:
+    header_parts = [p for p in [applicant.get("name"), " | ".join(x for x in [applicant.get("email"), applicant.get("phone")] if x)] if p]
+    footer_name = applicant.get("name") or ""
+
+    def _with_applicant(body: str) -> str:
+        res = body.strip()
+        if header_parts and "{{Unternehmen}}" in res and not res.startswith(header_parts[0]):
+            res = "\n".join(header_parts) + "\n\n" + res
+        if footer_name and not res.rstrip().endswith(footer_name):
+            res = res.rstrip() + f"\n{footer_name}"
+        return res
+
+    if detected_type == "anschreiben" and source_text.strip():
+        base_tpl = _templatize_letter_deterministic(source_text)
+        if not generate_ab:
+            return [base_tpl], ["Original (Templatized)"]
+        alt_modern = re.sub(r"^Sehr geehrte[^\n]*", "{{salutation}}", base_tpl)
+        matched_key = _match_profession_key(profession_hint or source_text)
+        preset_variants = PROFESSION_TEMPLATES[matched_key]["variants"]
+        return (
+            [base_tpl, _with_applicant(preset_variants[1]["text"]), _with_applicant(preset_variants[2]["text"])],
+            ["Original (Templatized)", preset_variants[1]["name"], preset_variants[2]["name"]],
+        )
+
+    chosen_key = profession_key if profession_key in PROFESSION_TEMPLATES else _match_profession_key(f"{profession_hint} {source_text}")
+    variants = PROFESSION_TEMPLATES[chosen_key]["variants"]
+    if not generate_ab:
+        return [_with_applicant(variants[0]["text"])], [variants[0]["name"]]
+    return (
+        [_with_applicant(v["text"]) for v in variants[:3]],
+        [v["name"] for v in variants[:3]],
+    )
+
+
+@cover_letters_bp.route("/api/create-anschreibens/profession-templates", methods=["GET"])
+def api_profession_templates():
+    items = [
+        {"key": item["key"], "label": item["label"], "variant_count": len(item["variants"])}
+        for item in PROFESSION_TEMPLATES.values()
+    ]
+    return jsonify({"success": True, "templates": items})
+
+
+@cover_letters_bp.route("/api/create-anschreibens/build-from-source", methods=["POST"])
+def api_build_from_source():
+    """
+    Drop & Go builder: accepts a dropped CV/Anschreiben file (.pdf/.docx/.txt),
+    a curated profession_key, or existing editor text and outputs a ready-to-send
+    bulk template (plus optional 3 A/B variations).
+    """
+    try:
+        if request.content_type and "multipart/form-data" in request.content_type:
+            session_id = str(request.form.get("session_id") or "").strip()
+            source_kind = str(request.form.get("source_kind") or "auto").strip().lower()
+            profession_key = str(request.form.get("profession_key") or "").strip().lower()
+            profession_hint = str(request.form.get("profession_hint") or "").strip()
+            existing_text = str(request.form.get("existing_text") or "").strip()
+            generate_ab = str(request.form.get("generate_ab") or "true").lower() in ("1", "true", "yes", "on")
+            uploaded_file = request.files.get("file")
+        else:
+            data = request.get_json(silent=True) or {}
+            session_id = str(data.get("session_id") or "").strip()
+            source_kind = str(data.get("source_kind") or "auto").strip().lower()
+            profession_key = str(data.get("profession_key") or "").strip().lower()
+            profession_hint = str(data.get("profession_hint") or "").strip()
+            existing_text = str(data.get("existing_text") or "").strip()
+            generate_ab = bool(data.get("generate_ab", True))
+            uploaded_file = None
+
+        session_data = _pdf_sessions.get(session_id) if session_id else None
+        if session_data and not profession_hint:
+            rows = session_data.get("rows") or []
+            if rows and isinstance(rows[0], dict):
+                profession_hint = str(rows[0].get("Position") or rows[0].get("Titel") or rows[0].get("title") or "").strip()
+
+        extracted_text = ""
+        if uploaded_file and getattr(uploaded_file, "filename", ""):
+            extracted_text = _extract_uploaded_document_text(uploaded_file)
+            if not extracted_text:
+                return jsonify({"success": False, "error": "Could not extract text from uploaded file."}), 400
+
+        if profession_key and profession_key in PROFESSION_TEMPLATES and not extracted_text:
+            detected_type = "template"
+        elif extracted_text:
+            detected_type = _detect_document_kind(extracted_text, source_kind)
+        elif existing_text:
+            detected_type = "anschreiben"
+            extracted_text = existing_text
+        else:
+            detected_type = "template"
+            profession_key = _match_profession_key(profession_hint)
+
+        applicant = _extract_applicant_info_from_text(extracted_text) if extracted_text else {"name": "", "email": "", "phone": ""}
+
+        # Inject extracted applicant info into active session rows if detected
+        if session_data and any(applicant.values()):
+            for row in session_data.get("rows") or []:
+                if isinstance(row, dict):
+                    if applicant["name"] and not row.get("Bewerber_Name"):
+                        row["Bewerber_Name"] = applicant["name"]
+                    if applicant["email"] and not row.get("Bewerber_Email"):
+                        row["Bewerber_Email"] = applicant["email"]
+                    if applicant["phone"] and not row.get("Bewerber_Telefon"):
+                        row["Bewerber_Telefon"] = applicant["phone"]
+            cols = session_data.setdefault("columns", [])
+            for k in ("Bewerber_Name", "Bewerber_Email", "Bewerber_Telefon"):
+                if k not in cols:
+                    cols.append(k)
+
+        used_ai = False
+        templates: List[str] = []
+        variant_names: List[str] = []
+
+        # Use AI when configured and input requires synthesis/A-B rewriting from user document or text
+        ai_attr = getattr(ai_manager, "is_configured", False)
+        ai_ready = bool(ai_attr() if callable(ai_attr) else ai_attr)
+        should_call_ai = ai_ready and (bool(extracted_text) or (generate_ab and bool(existing_text)))
+        if should_call_ai:
+            target_hint = profession_hint or (PROFESSION_TEMPLATES.get(profession_key, {}).get("label") or "Ausbildung")
+            placeholder_spec = "{{Unternehmen}}, {{Ort}}, {{Position}}, {{salutation}}, {{heutigenDatum}}"
+            if generate_ab:
+                sys_prompt = (
+                    "Du bist ein erfahrener deutscher Bewerbungscoach. Erstelle exakt 3 unterschiedliche "
+                    "A/B-Anschreiben-Vorlagen (DIN 5008) als valides JSON ohne Markdown-Codeblock.\n"
+                    f"Verwende zwingend diese Platzhalter: {placeholder_spec}.\n"
+                    "Die 3 Varianten sollen denselben Inhalt in 3 Stilen formulieren: "
+                    "1) 'Klassisch', 2) 'Modern & Direkt', 3) 'Praxisorientiert'.\n"
+                    'Format: {"variations": [{"name": "Klassisch", "text": "..."}, {"name": "Modern & Direkt", "text": "..."}, {"name": "Praxisorientiert", "text": "..."}]}'
+                )
+            else:
+                sys_prompt = (
+                    "Du bist ein erfahrener deutscher Bewerbungscoach. Erstelle eine professionelle "
+                    "DIN-5008-Serienbrief-Vorlage auf Deutsch (reiner Text, kein Markdown).\n"
+                    f"Verwende zwingend diese Platzhalter: {placeholder_spec}."
+                )
+
+            if detected_type == "anschreiben":
+                user_prompt = (
+                    f"Zielberuf / Liste: {target_hint}\n"
+                    "Konvertiere dieses vorhandene Anschreiben in eine wiederverwendbare Serien-Vorlage mit Platzhaltern "
+                    "(ersetze konkrete Firmennamen, Daten und Anreden durch {{Unternehmen}}, {{Ort}}, {{Position}}, {{salutation}}, {{heutigenDatum}}):\n\n"
+                    f"{extracted_text[:4000]}"
+                )
+            else:
+                user_prompt = (
+                    f"Zielberuf / Liste: {target_hint}\n"
+                    "Nutze diesen Lebenslauf, um eine passende Bewerbungsvorlage (DIN 5008) mit echten Stärken des Bewerbers zu schreiben:\n\n"
+                    f"{extracted_text[:4000]}"
+                )
+
+            ai_res = ai_manager.complete(
+                prompt=user_prompt,
+                system_prompt=sys_prompt,
+                max_output_tokens=1800 if generate_ab else 800,
+                temperature=0.45,
+            )
+            if ai_res.get("success") and ai_res.get("text"):
+                raw_out = str(ai_res.get("text") or "").strip()
+                if generate_ab:
+                    parsed = _parse_ab_variations_json(raw_out)
+                    if parsed:
+                        templates = [p["text"] for p in parsed]
+                        variant_names = [p["name"] for p in parsed]
+                        used_ai = True
+                elif len(raw_out) > 60:
+                    templates = [raw_out]
+                    variant_names = ["AI Template"]
+                    used_ai = True
+
+        if not templates:
+            templates, variant_names = _build_deterministic_bulk_templates(
+                detected_type=detected_type,
+                source_text=extracted_text,
+                profession_key=profession_key,
+                profession_hint=profession_hint,
+                applicant=applicant,
+                generate_ab=generate_ab,
+            )
+
+        if session_data:
+            session_data["templates"] = list(templates)
+            session_data["template"] = templates[0]
+            session_data["active_template_index"] = 0
+
+        return jsonify({
+            "success": True,
+            "detected_type": detected_type,
+            "used_ai": used_ai,
+            "extracted_applicant": applicant,
+            "templates": templates,
+            "variant_names": variant_names,
+            "message": f"Built {len(templates)} template variation(s) ({detected_type}).",
+        })
+    except Exception as exc:
+        logger.error("api_build_from_source error: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 500

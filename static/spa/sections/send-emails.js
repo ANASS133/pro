@@ -46,6 +46,14 @@
         const previewToVal = document.getElementById('cb-preview-to-val');
         const previewSubjectVal = document.getElementById('cb-preview-subject-val');
         const previewBodyVal = document.getElementById('cb-preview-body-val');
+        const pdfBatchSelect = document.getElementById('send-emails-pdf_batch_folder');
+        const pdfsStatusPill = document.getElementById('cb-pdfs-status-pill');
+        const pdfBatchPickerRow = document.getElementById('cb-pdf-batch-picker-row');
+        const pdfTransferBanner = document.getElementById('cb-pdf-transfer-banner');
+        const pdfBatchMatchSummary = document.getElementById('cb-pdf-batch-match-summary');
+        const personalizedPdfsList = document.getElementById('cb-personalized-pdfs-list');
+        const refreshPdfBatchesBtn = document.getElementById('cb-refresh-pdf-batches-btn');
+        const previewAttachmentsVal = document.getElementById('cb-preview-attachments-val');
 
         // Step 3 elements
         const fullNameInput = document.getElementById('send-emails-full_name');
@@ -103,6 +111,11 @@
         let totalFileRows = 0;
         let validEmailCount = 0;
         let duplicateCount = 0;
+        let availablePdfBatches = [];
+        let selectedBatchFiles = [];
+        let selectedBatchLookup = new Map();
+        let activeTransferInfo = null;
+        let activeCampaignInfo = null;
 
         const escapeHtml = window.SPAUtils?.escapeHtml || ((value) => String(value || '')
             .replace(/&/g, '&amp;')
@@ -287,6 +300,13 @@
                 renderPreviewTable(detectedColumns, parsedDataRows);
                 renderDynamicVariablePills(detectedColumns);
                 populateSampleRowSelector(parsedDataRows);
+                if (pdfBatchSelect && !pdfBatchSelect.value && availablePdfBatches.length > 0) {
+                    const newest = availablePdfBatches[0].folder;
+                    pdfBatchSelect.value = newest;
+                    await fetchBatchFiles(newest);
+                } else {
+                    refreshPersonalizedPdfsUI();
+                }
                 updateLivePreview();
                 saveSendFormState();
             } catch (err) {
@@ -530,6 +550,38 @@
 
             previewSubjectVal.textContent = renderedSubject || 'No subject entered yet';
             previewBodyVal.textContent = renderedBody || 'Rendered email body preview will appear here...';
+
+            if (previewAttachmentsVal) {
+                const attChips = [];
+                const matchedPdf = getMatchedPdfForRow(sampleRow, rowIndex);
+                if (matchedPdf && matchedPdf.filename) {
+                    const linkHtml = matchedPdf.previewUrl
+                        ? `<a href="${escapeHtml(matchedPdf.previewUrl)}" target="_blank" rel="noopener noreferrer" class="cb-pdf-chip-preview">Preview &nearr;</a>`
+                        : '';
+                    attChips.push(
+                        `<span class="cb-preview-att-chip is-personalized"><span>${escapeHtml(matchedPdf.filename)}</span>${linkHtml}</span>`
+                    );
+                }
+                const staticFiles = Array.from(attachmentsInput?.files || []);
+                if (staticFiles.length > 0) {
+                    staticFiles.forEach((f) => {
+                        attChips.push(
+                            `<span class="cb-preview-att-chip"><span>${escapeHtml(f.name)}</span> (${formatFileSize(f.size)})</span>`
+                        );
+                    });
+                } else if (activeCampaignInfo && Array.isArray(activeCampaignInfo.attachments) && activeCampaignInfo.attachments.length > 0) {
+                    activeCampaignInfo.attachments.forEach((att) => {
+                        if (!att || !att.filename) return;
+                        const sizePart = att.size ? ` (${formatFileSize(att.size)})` : '';
+                        attChips.push(
+                            `<span class="cb-preview-att-chip"><span>${escapeHtml(att.filename)}</span>${sizePart} · Saved</span>`
+                        );
+                    });
+                }
+                previewAttachmentsVal.innerHTML = attChips.length > 0
+                    ? attChips.join('')
+                    : 'No attachments';
+            }
         }
 
         if (sampleRowSelect) {
@@ -540,6 +592,273 @@
         if (attachmentsInput) {
             attachmentsInput.addEventListener('change', () => {
                 renderAttachmentsChips(Array.from(attachmentsInput.files || []));
+                updateLivePreview();
+                updateSummaryDashboard();
+            });
+        }
+
+        function normalizePdfMatchKey(value) {
+            return String(value || '')
+                .trim()
+                .toLowerCase()
+                .replace(/[^a-z0-9äöüß]+/g, '');
+        }
+
+        function buildBatchLookup(files) {
+            const map = new Map();
+            (files || []).forEach((fname) => {
+                const stem = String(fname || '').replace(/\.pdf$/i, '');
+                if (!stem) return;
+                map.set(`exact:${stem}`, fname);
+                map.set(`lower:${stem.toLowerCase()}`, fname);
+                const norm = normalizePdfMatchKey(stem);
+                if (norm && !map.has(`norm:${norm}`)) {
+                    map.set(`norm:${norm}`, fname);
+                }
+            });
+            return map;
+        }
+
+        function getMatchedPdfForRow(row, rowIndex) {
+            const safeRow = row || {};
+            if (activeTransferInfo) {
+                const fname = safeRow.filename || '';
+                if (!fname) return null;
+                return {
+                    filename: fname,
+                    previewUrl: `/api/send-emails/preview-generated-pdf?transfer=${encodeURIComponent(activeTransferInfo.id || '')}&row_index=${encodeURIComponent(rowIndex || 0)}`,
+                };
+            }
+            if (activeCampaignInfo && Number(activeCampaignInfo.pdf_count || 0) > 0) {
+                const fname = safeRow.filename || '';
+                if (!safeRow.has_pdf || !fname || fname === 'N/A') return null;
+                const actualIdx = Number.isInteger(safeRow.raw_row_index) ? safeRow.raw_row_index : (rowIndex || 0);
+                return {
+                    filename: fname,
+                    previewUrl: `/api/send-emails/preview-generated-pdf?campaign=${encodeURIComponent(activeCampaignInfo.id || '')}&row_index=${encodeURIComponent(actualIdx)}`,
+                };
+            }
+
+            const folder = pdfBatchSelect ? String(pdfBatchSelect.value || '').trim() : '';
+            if (!folder || selectedBatchLookup.size === 0) return null;
+
+            const company = String(
+                safeRow.company || safeRow.Unternehmen || safeRow.Firma || safeRow.arbeitgeber || ''
+            ).trim();
+            if (!company) return null;
+
+            const sanitized = company.replace(/[\\/*?:"<>|]/g, '').replace(/\s+/g, '_').replace(/^[_.]+|[_.]+$/g, '');
+            const matched = selectedBatchLookup.get(`exact:${sanitized}`)
+                || selectedBatchLookup.get(`exact:${company}`)
+                || selectedBatchLookup.get(`lower:${sanitized.toLowerCase()}`)
+                || selectedBatchLookup.get(`lower:${company.toLowerCase()}`)
+                || selectedBatchLookup.get(`norm:${normalizePdfMatchKey(sanitized)}`)
+                || selectedBatchLookup.get(`norm:${normalizePdfMatchKey(company)}`);
+
+            if (!matched) return null;
+            return {
+                filename: matched,
+                previewUrl: `/api/send-emails/preview-generated-pdf?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(matched)}`,
+            };
+        }
+
+        async function fetchBatchFiles(folder) {
+            const cleanFolder = String(folder || '').trim();
+            if (!cleanFolder) {
+                selectedBatchFiles = [];
+                selectedBatchLookup = new Map();
+                refreshPersonalizedPdfsUI();
+                return;
+            }
+            try {
+                const res = await fetch(`/api/send-emails/generated-pdf-batches/${encodeURIComponent(cleanFolder)}/files`);
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    selectedBatchFiles = Array.isArray(data.files) ? data.files : [];
+                    selectedBatchLookup = buildBatchLookup(selectedBatchFiles);
+                } else {
+                    selectedBatchFiles = [];
+                    selectedBatchLookup = new Map();
+                }
+            } catch (_e) {
+                selectedBatchFiles = [];
+                selectedBatchLookup = new Map();
+            }
+            refreshPersonalizedPdfsUI();
+            updateLivePreview();
+        }
+
+        async function loadGeneratedPdfBatches(autoSelectBest) {
+            if (!pdfBatchSelect) return;
+            try {
+                const res = await fetch('/api/send-emails/generated-pdf-batches');
+                if (res.status === 404) {
+                    availablePdfBatches = [];
+                    if (!activeTransferInfo && !activeCampaignInfo && pdfsStatusPill && pdfBatchMatchSummary) {
+                        pdfsStatusPill.textContent = 'Server restart needed';
+                        pdfsStatusPill.className = 'cb-badge cb-badge-neutral';
+                        pdfBatchMatchSummary.textContent = 'Restart python app.py to enable generated PDF batch discovery.';
+                    }
+                    return;
+                }
+                const data = await res.json();
+                availablePdfBatches = (res.ok && data.success && Array.isArray(data.batches)) ? data.batches : [];
+
+                const prevVal = pdfBatchSelect.value;
+                pdfBatchSelect.innerHTML = '<option value="">None (do not attach personalized PDFs)</option>';
+                availablePdfBatches.forEach((b) => {
+                    const opt = document.createElement('option');
+                    opt.value = b.folder;
+                    opt.textContent = `${b.folder} — ${b.pdf_count} PDFs (${b.modified_at})`;
+                    pdfBatchSelect.appendChild(opt);
+                });
+
+                if (activeTransferInfo || (activeCampaignInfo && Number(activeCampaignInfo.pdf_count || 0) > 0)) {
+                    refreshPersonalizedPdfsUI();
+                    return;
+                }
+
+                let targetFolder = '';
+                if (activeCampaignInfo && activeCampaignInfo.pdf_batch_folder && availablePdfBatches.some((b) => b.folder === activeCampaignInfo.pdf_batch_folder)) {
+                    targetFolder = activeCampaignInfo.pdf_batch_folder;
+                } else if (prevVal && availablePdfBatches.some((b) => b.folder === prevVal)) {
+                    targetFolder = prevVal;
+                } else if (autoSelectBest && !activeCampaignInfo && availablePdfBatches.length > 0) {
+                    targetFolder = availablePdfBatches[0].folder;
+                }
+
+                if (targetFolder) {
+                    pdfBatchSelect.value = targetFolder;
+                    await fetchBatchFiles(targetFolder);
+                } else {
+                    refreshPersonalizedPdfsUI();
+                }
+            } catch (_e) {
+                refreshPersonalizedPdfsUI();
+            }
+        }
+
+        function refreshPersonalizedPdfsUI() {
+            if (!personalizedPdfsList || !pdfsStatusPill) return;
+
+            if (activeTransferInfo) {
+                const count = Number(activeTransferInfo.pdf_count || activeTransferInfo.total_rows || 0);
+                pdfsStatusPill.textContent = `${count} PDFs Linked`;
+                pdfsStatusPill.className = 'cb-badge cb-badge-success';
+                if (pdfBatchPickerRow) pdfBatchPickerRow.hidden = true;
+                if (pdfTransferBanner) {
+                    pdfTransferBanner.hidden = false;
+                    pdfTransferBanner.textContent = `${count} personalized Anschreiben PDFs transferred from Cover Letter Studio and auto-attached per recipient.`;
+                }
+                const sampleChips = (parsedDataRows || []).slice(0, 6).map((row, idx) => {
+                    const matched = getMatchedPdfForRow(row, idx);
+                    if (!matched) return '';
+                    return `<div class="cb-pdf-chip"><span>${escapeHtml(matched.filename)}</span><a href="${escapeHtml(matched.previewUrl)}" target="_blank" rel="noopener noreferrer" class="cb-pdf-chip-preview">Preview &nearr;</a></div>`;
+                }).filter(Boolean);
+                const extra = Math.max(0, count - sampleChips.length);
+                if (extra > 0) {
+                    sampleChips.push(`<span class="cb-pdf-chip-more">+ ${extra} more personalized PDFs</span>`);
+                }
+                personalizedPdfsList.innerHTML = sampleChips.length > 0
+                    ? sampleChips.join('')
+                    : '<span class="cb-attachments-empty">Transfer PDFs ready.</span>';
+                updateSummaryDashboard();
+                return;
+            }
+
+            if (activeCampaignInfo && Number(activeCampaignInfo.pdf_count || 0) > 0) {
+                const count = Number(activeCampaignInfo.pdf_count || 0);
+                pdfsStatusPill.textContent = `${count} PDFs Safeguarded`;
+                pdfsStatusPill.className = 'cb-badge cb-badge-success';
+                if (pdfBatchPickerRow) pdfBatchPickerRow.hidden = true;
+                if (pdfTransferBanner) {
+                    pdfTransferBanner.hidden = false;
+                    pdfTransferBanner.textContent = `${count} personalized Anschreiben PDFs permanently safeguarded in this saved campaign.`;
+                }
+                const sampleChips = (parsedDataRows || []).slice(0, 6).map((row, idx) => {
+                    const matched = getMatchedPdfForRow(row, idx);
+                    if (!matched) return '';
+                    return `<div class="cb-pdf-chip"><span>${escapeHtml(matched.filename)}</span><a href="${escapeHtml(matched.previewUrl)}" target="_blank" rel="noopener noreferrer" class="cb-pdf-chip-preview">Preview &nearr;</a></div>`;
+                }).filter(Boolean);
+                const extra = Math.max(0, count - sampleChips.length);
+                if (extra > 0) {
+                    sampleChips.push(`<span class="cb-pdf-chip-more">+ ${extra} more personalized PDFs</span>`);
+                }
+                personalizedPdfsList.innerHTML = sampleChips.length > 0
+                    ? sampleChips.join('')
+                    : '<span class="cb-attachments-empty">Campaign PDFs safeguarded.</span>';
+                updateSummaryDashboard();
+                return;
+            }
+
+            if (pdfTransferBanner) pdfTransferBanner.hidden = true;
+            if (pdfBatchPickerRow) pdfBatchPickerRow.hidden = false;
+
+            const folder = pdfBatchSelect ? String(pdfBatchSelect.value || '').trim() : '';
+            if (!folder || selectedBatchFiles.length === 0) {
+                pdfsStatusPill.textContent = availablePdfBatches.length ? 'None selected' : 'No batches found';
+                pdfsStatusPill.className = 'cb-badge cb-badge-neutral';
+                if (pdfBatchMatchSummary) {
+                    pdfBatchMatchSummary.textContent = availablePdfBatches.length
+                        ? 'Select a generated PDF batch above to attach each company’s personalized Anschreiben.'
+                        : 'Generate PDFs in Anschreiben Studio first if you want per-company cover letters attached.';
+                }
+                personalizedPdfsList.innerHTML = '<span class="cb-attachments-empty">No generated Anschreiben PDFs selected.</span>';
+                updateSummaryDashboard();
+                return;
+            }
+
+            const totalPdfs = selectedBatchFiles.length;
+            let sampleMatched = 0;
+            if (Array.isArray(parsedDataRows) && parsedDataRows.length > 0) {
+                parsedDataRows.forEach((row, idx) => {
+                    if (getMatchedPdfForRow(row, idx)) sampleMatched++;
+                });
+            }
+
+            pdfsStatusPill.textContent = `${totalPdfs} PDFs Ready`;
+            pdfsStatusPill.className = 'cb-badge cb-badge-success';
+            if (pdfBatchMatchSummary) {
+                pdfBatchMatchSummary.textContent = parsedDataRows.length > 0
+                    ? `Matched ${sampleMatched}/${parsedDataRows.length} preview rows in "${folder}" (${totalPdfs} total PDFs in batch).`
+                    : `${totalPdfs} generated PDFs ready in "${folder}". Each recipient will receive the PDF matching its company name.`;
+            }
+
+            const sampleToDisplay = [];
+            if (Array.isArray(parsedDataRows) && parsedDataRows.length > 0) {
+                for (let i = 0; i < parsedDataRows.length && sampleToDisplay.length < 6; i++) {
+                    const matched = getMatchedPdfForRow(parsedDataRows[i], i);
+                    if (matched) sampleToDisplay.push(matched);
+                }
+            }
+            if (sampleToDisplay.length === 0) {
+                selectedBatchFiles.slice(0, 6).forEach((fname) => {
+                    sampleToDisplay.push({
+                        filename: fname,
+                        previewUrl: `/api/send-emails/preview-generated-pdf?folder=${encodeURIComponent(folder)}&filename=${encodeURIComponent(fname)}`,
+                    });
+                });
+            }
+
+            const chipsHtml = sampleToDisplay.map((item) => (
+                `<div class="cb-pdf-chip"><span>${escapeHtml(item.filename)}</span><a href="${escapeHtml(item.previewUrl)}" target="_blank" rel="noopener noreferrer" class="cb-pdf-chip-preview">Preview &nearr;</a></div>`
+            ));
+            const remaining = Math.max(0, totalPdfs - sampleToDisplay.length);
+            if (remaining > 0) {
+                chipsHtml.push(`<span class="cb-pdf-chip-more">+ ${remaining} more PDFs</span>`);
+            }
+            personalizedPdfsList.innerHTML = chipsHtml.join('');
+            updateSummaryDashboard();
+        }
+
+        if (pdfBatchSelect) {
+            pdfBatchSelect.addEventListener('change', () => {
+                fetchBatchFiles(pdfBatchSelect.value).catch(() => {});
+            });
+        }
+        if (refreshPdfBatchesBtn) {
+            refreshPdfBatchesBtn.addEventListener('click', () => {
+                loadGeneratedPdfBatches(false).catch(() => {});
             });
         }
 
@@ -547,21 +866,41 @@
             if (!attachmentsChipsList) return;
             attachmentsChipsList.innerHTML = '';
 
-            if (!files || files.length === 0) {
-                attachmentsChipsList.innerHTML = '<span class="cb-attachments-empty">No attachments added yet.</span>';
+            if (files && files.length > 0) {
+                files.forEach((file) => {
+                    const chip = document.createElement('div');
+                    chip.className = 'cb-attachment-chip';
+                    chip.innerHTML = `
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                        <span class="cb-attachment-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
+                        <span class="cb-attachment-size">(${formatFileSize(file.size)})</span>
+                    `;
+                    attachmentsChipsList.appendChild(chip);
+                });
                 return;
             }
 
-            files.forEach((file) => {
-                const chip = document.createElement('div');
-                chip.className = 'cb-attachment-chip';
-                chip.innerHTML = `
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                    <span class="cb-attachment-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
-                    <span class="cb-attachment-size">(${formatFileSize(file.size)})</span>
-                `;
-                attachmentsChipsList.appendChild(chip);
-            });
+            const savedAttachments = activeCampaignInfo && Array.isArray(activeCampaignInfo.attachments)
+                ? activeCampaignInfo.attachments
+                : [];
+            if (savedAttachments.length > 0) {
+                savedAttachments.forEach((att) => {
+                    if (!att || !att.filename) return;
+                    const chip = document.createElement('div');
+                    chip.className = 'cb-attachment-chip';
+                    const sizeHtml = att.size ? `<span class="cb-attachment-size">(${formatFileSize(att.size)})</span>` : '';
+                    chip.innerHTML = `
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                        <span class="cb-attachment-name" title="${escapeHtml(att.filename)}">${escapeHtml(att.filename)}</span>
+                        ${sizeHtml}
+                        <span class="cb-badge cb-badge-success">Saved</span>
+                    `;
+                    attachmentsChipsList.appendChild(chip);
+                });
+                return;
+            }
+
+            attachmentsChipsList.innerHTML = '<span class="cb-attachments-empty">No attachments added yet.</span>';
         }
 
         // One Document Mode Toggle
@@ -640,9 +979,17 @@
                 summaryRecipients.textContent = `${count} Recipients`;
             }
             if (summaryAttachments) {
-                const attCount = attachmentsInput?.files?.length || 0;
+                const uploadedAttCount = attachmentsInput?.files?.length || 0;
+                const savedAttCount = Array.isArray(activeCampaignInfo?.attachments) ? activeCampaignInfo.attachments.length : 0;
+                const attCount = uploadedAttCount > 0 ? uploadedAttCount : savedAttCount;
                 const hasOneDoc = oneDocumentToggle?.checked;
+                const personalPdfCount = activeTransferInfo
+                    ? Number(activeTransferInfo.pdf_count || activeTransferInfo.total_rows || 0)
+                    : (activeCampaignInfo && Number(activeCampaignInfo.pdf_count || 0) > 0)
+                        ? Number(activeCampaignInfo.pdf_count || 0)
+                        : (pdfBatchSelect?.value ? selectedBatchFiles.length : 0);
                 const parts = [];
+                if (personalPdfCount > 0) parts.push(`${personalPdfCount} Personalized PDFs`);
                 if (attCount > 0) parts.push(`${attCount} ${attCount === 1 ? 'Attachment' : 'Attachments'}`);
                 if (hasOneDoc) parts.push('One Document PDF');
                 summaryAttachments.textContent = parts.length > 0 ? parts.join(' + ') : 'No attachments';
@@ -739,6 +1086,9 @@
 
                 try {
                     const testFormData = new FormData();
+                    if (campaignIdInput?.value) {
+                        testFormData.append('campaign_id', campaignIdInput.value);
+                    }
                     testFormData.append('sender_email', senderEmail);
                     testFormData.append('app_password', appPassword);
                     testFormData.append('test_recipient', testRecipient);
@@ -894,7 +1244,10 @@
         }
 
         function renderCampaignInfo(campaignInfo, activeSendJob) {
+            activeCampaignInfo = campaignInfo || null;
+            activeTransferInfo = null;
             if (campaignIdInput) campaignIdInput.value = campaignInfo.id || '';
+            if (transferIdInput) transferIdInput.value = '';
             if (dataFileInput) dataFileInput.disabled = true;
             if (dataFileName) dataFileName.textContent = `${campaignInfo.total_rows} recipients loaded`;
             if (fileMetaSummary) fileMetaSummary.textContent = `Saved campaign: ${campaignInfo.name || campaignInfo.id}`;
@@ -904,12 +1257,20 @@
             totalFileRows = campaignInfo.total_rows || 0;
             if (headerRecipientCount) headerRecipientCount.textContent = totalFileRows;
 
+            const savedPdfCount = Number(campaignInfo.pdf_count || 0);
+            const savedAttCount = Array.isArray(campaignInfo.attachments) ? campaignInfo.attachments.length : 0;
+            const savedExtras = [];
+            if (savedPdfCount > 0) savedExtras.push(`${savedPdfCount} Personalized PDFs`);
+            if (savedAttCount > 0) savedExtras.push(`${savedAttCount} ${savedAttCount === 1 ? 'Attachment' : 'Attachments'}`);
+            if (campaignInfo.has_app_password || campaignInfo.app_password) savedExtras.push('App Password');
+
             const html = `
                 <div class="campaign-box-head">
                     <div>
                         <strong>Saved template loaded:</strong> ${escapeHtml(campaignInfo.name)}<br>
                         Progress: ${campaignInfo.sent_rows}/${campaignInfo.total_rows} sent, ${campaignInfo.remaining_rows} remaining.
-                        ${campaignInfo.one_document?.enabled ? `<br>One Document Mode: ${campaignInfo.one_document.action === 'add' ? 'Add' : 'Replace'} on page ${campaignInfo.one_document.page || 1}` : ''}
+                        ${savedExtras.length > 0 ? `<br>Safeguarded: ${escapeHtml(savedExtras.join(' · '))}` : ''}
+                        ${campaignInfo.one_document?.enabled ? `<br>One Document Mode: ${campaignInfo.one_document.action === 'add' ? 'Add' : 'Replace'} on page ${campaignInfo.one_document.page || 1}${campaignInfo.one_document.base_filename ? ` (${escapeHtml(campaignInfo.one_document.base_filename)})` : ''}` : ''}
                     </div>
                 </div>
             `;
@@ -918,25 +1279,71 @@
                 campaignBox.hidden = false;
             }
 
-            if (fullNameInput && campaignInfo.full_name) fullNameInput.value = campaignInfo.full_name;
-            if (senderEmailInput && campaignInfo.sender_email) senderEmailInput.value = campaignInfo.sender_email;
-            if (recipientColumnInput && campaignInfo.recipient_column) recipientColumnInput.value = campaignInfo.recipient_column;
-            if (subjectInput && campaignInfo.subject_template) subjectInput.value = campaignInfo.subject_template;
-            if (bodyInput && campaignInfo.body_template) bodyInput.value = campaignInfo.body_template;
+            if (fullNameInput) fullNameInput.value = campaignInfo.full_name || '';
+            if (senderEmailInput) senderEmailInput.value = campaignInfo.sender_email || '';
+            if (appPasswordInput) appPasswordInput.value = campaignInfo.app_password || '';
+            if (recipientColumnInput) recipientColumnInput.value = campaignInfo.recipient_column || 'email';
+            if (subjectInput) subjectInput.value = campaignInfo.subject_template || '';
+            if (bodyInput) bodyInput.value = campaignInfo.body_template || '';
+
+            if (limitInput) {
+                limitInput.value = campaignInfo.last_limit != null ? String(campaignInfo.last_limit) : '';
+            }
+            if (jitterMinInput) {
+                jitterMinInput.value = Number(campaignInfo.jitter_min_seconds || 0) > 0 ? String(campaignInfo.jitter_min_seconds) : '';
+            }
+            if (jitterMaxInput) {
+                jitterMaxInput.value = Number(campaignInfo.jitter_max_seconds || 0) > 0 ? String(campaignInfo.jitter_max_seconds) : '';
+            }
+            if (batchSizeInput) {
+                batchSizeInput.value = campaignInfo.batch_size != null ? String(campaignInfo.batch_size) : '';
+            }
+            if (batchPauseInput) {
+                const pauseSec = Number(campaignInfo.batch_pause_seconds || 0);
+                batchPauseInput.value = pauseSec > 0 ? String(Math.round((pauseSec / 60) * 100) / 100) : '';
+            }
+
+            const oneDoc = campaignInfo.one_document || {};
+            if (oneDocumentToggle) {
+                oneDocumentToggle.checked = Boolean(oneDoc.enabled);
+                if (oneDocumentFields) oneDocumentFields.hidden = !oneDocumentToggle.checked;
+            }
+            const oneDocPageInput = document.getElementById('send-emails-one_document_page');
+            if (oneDocPageInput) oneDocPageInput.value = String(oneDoc.page || 1);
+            const oneDocActionInput = document.getElementById('send-emails-one_document_action');
+            if (oneDocActionInput) oneDocActionInput.value = oneDoc.action || 'replace';
+            if (oneDocumentBaseName) {
+                oneDocumentBaseName.textContent = oneDoc.has_base_document
+                    ? `Saved: ${oneDoc.base_filename || 'Base PDF'}`
+                    : 'No file selected';
+            }
 
             if (campaignInfo.preview && campaignInfo.preview.length > 0) {
                 parsedDataRows = campaignInfo.preview.map(p => ({
+                    ...(p.context || {}),
+                    raw_row_index: p.raw_row_index,
+                    has_pdf: Boolean(p.has_pdf),
                     recipient: p.recipient,
                     email: p.recipient,
                     company: p.company,
-                    filename: p.filename
+                    filename: p.has_pdf ? (p.filename || '') : ''
                 }));
+                const extraCols = Array.isArray(campaignInfo.columns) && campaignInfo.columns.length > 0
+                    ? campaignInfo.columns
+                    : Object.keys(parsedDataRows[0] || {}).filter(k => k !== 'raw_row_index' && k !== 'has_pdf');
+                detectedColumns = extraCols;
+                renderDynamicVariablePills(detectedColumns);
                 populateSampleRowSelector(parsedDataRows);
-                renderPreviewTable(['email', 'company', 'filename'], parsedDataRows);
+                const tableCols = savedPdfCount > 0 ? ['email', 'company', 'filename'] : ['email', 'company'];
+                renderPreviewTable(tableCols, parsedDataRows);
             }
 
+            renderAttachmentsChips(Array.from(attachmentsInput?.files || []));
             updateCharCounters();
+            refreshPersonalizedPdfsUI();
             updateLivePreview();
+            updateSummaryDashboard();
+            validateStep4();
             saveSendFormState();
 
             if (activeSendJob && activeSendJob.job_id) {
@@ -945,6 +1352,8 @@
         }
 
         function renderTransferInfo(transferInfo) {
+            activeTransferInfo = transferInfo || null;
+            activeCampaignInfo = null;
             if (transferIdInput) transferIdInput.value = transferInfo.id || '';
             if (dataFileInput) dataFileInput.disabled = true;
             if (dataFileName) dataFileName.textContent = `${transferInfo.total_rows} recipients loaded from cover letters`;
@@ -972,18 +1381,26 @@
 
             if (transferInfo.preview && transferInfo.preview.length > 0) {
                 parsedDataRows = transferInfo.preview.map(p => ({
+                    ...(p.context || {}),
                     recipient: p.recipient,
                     email: p.recipient,
-                    company: p.company || 'N/A',
+                    company: p.company || p.context?.company || p.context?.Unternehmen || 'N/A',
                     filename: p.filename
                 }));
+                const extraCols = Array.isArray(transferInfo.columns) && transferInfo.columns.length > 0
+                    ? transferInfo.columns
+                    : Object.keys(parsedDataRows[0] || {});
+                detectedColumns = extraCols;
+                renderDynamicVariablePills(detectedColumns);
                 populateSampleRowSelector(parsedDataRows);
                 renderPreviewTable(['email', 'company', 'filename'], parsedDataRows);
             }
 
             updateCharCounters();
+            refreshPersonalizedPdfsUI();
             updateLivePreview();
             saveSendFormState();
+            goToStep(2);
         }
 
         // --- SUBMISSION & SEND PROGRESS ---
@@ -1035,10 +1452,16 @@
 
                 if (data.campaign_id && campaignIdInput) {
                     campaignIdInput.value = data.campaign_id;
+                    if (transferIdInput) transferIdInput.value = '';
                     const currentUrl = new URL(window.location.href);
                     currentUrl.searchParams.set('campaign', data.campaign_id);
                     currentUrl.searchParams.delete('transfer');
                     window.history.replaceState({}, '', currentUrl.toString());
+                    try {
+                        await loadCampaignOrTransferData();
+                    } catch (_reloadErr) {
+                        // Save succeeded; avoid overwriting success banner if UI reload fails.
+                    }
                 }
 
                 saveSendFormState();
@@ -1237,7 +1660,9 @@
                 restoreSendFormState();
                 bindAutoSaveEvents();
                 goToStep(1);
-                loadCampaignOrTransferData().catch(() => {});
+                loadCampaignOrTransferData()
+                    .then(() => loadGeneratedPdfBatches(true))
+                    .catch(() => loadGeneratedPdfBatches(true).catch(() => {}));
             },
             hide() {
                 if (sendJobPoll) {

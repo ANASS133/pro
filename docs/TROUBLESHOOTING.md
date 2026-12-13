@@ -16,3 +16,6 @@
 ## Windows PowerShell Notes
 - Use `;` instead of `&&` when chaining commands in Windows PowerShell 5.1.
 - Always invoke Python through `.\.venv\Scripts\python.exe`.
+
+## Offline Test Guard (`responses`)
+- `tests/conftest.py` blocks unmocked outbound HTTP requests via `responses` (`TEST_BLOCK_NETWORK=true`). If a test fails with `Connection refused by Responses`, register a `responses.add(...)` mock or patch `requests` in that test. To temporarily disable the guard for manual live debugging, set `TEST_BLOCK_NETWORK=false`.

@@ -10,6 +10,7 @@ BASE_DIR = Path(__file__).resolve().parent
 # Flask Settings
 SECRET_KEY = os.getenv("SECRET_KEY", "change-me-local")
 DEBUG = os.getenv("DEBUG", "True").lower() in ("true", "1", "yes")
+TEST_BLOCK_NETWORK = os.getenv("TEST_BLOCK_NETWORK", "true").lower() in ("true", "1", "yes")
 
 # Third-party API Credentials
 CAPTCHA_USERID = os.getenv("TRUECAPTCHA_USERID", "").strip()

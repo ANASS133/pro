@@ -1,0 +1,2 @@
+# Development & Testing Dependencies (exact pinned versions)
+responses==0.26.3

@@ -17,8 +17,9 @@ JobScout is a modular Flask + Vanilla JS Single Page Application for discovering
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt  # for running pytest offline
    ```
-2. **Configure `.env`:** Set `OPENAI_API_KEY` / `GEMINI_API_KEY`, optional `TRUECAPTCHA_USERID` / `TRUECAPTCHA_APIKEY`, `SUPABASE_URL` / `SUPABASE_ANON_KEY`, and SMTP credentials.
+2. **Configure `.env`:** Copy `.env.example` to `.env` and set `OPENAI_API_KEY` / `GEMINI_API_KEY`, optional `TRUECAPTCHA_USERID` / `TRUECAPTCHA_APIKEY`, `SUPABASE_URL` / `SUPABASE_ANON_KEY`, and SMTP credentials.
 3. **Start the Flask server:**
    ```powershell
    .\.venv\Scripts\python.exe app.py

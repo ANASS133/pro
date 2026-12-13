@@ -1,4 +1,32 @@
 import pytest
+import responses
+
+import config
+
+
+@pytest.fixture(autouse=True)
+def _offline_network_guard():
+    """Block unmocked outbound HTTP requests during tests using `responses`."""
+    if not getattr(config, "TEST_BLOCK_NETWORK", True):
+        yield None
+        return
+
+    mock = responses._default_mock
+    mock.reset()
+    mock.assert_all_requests_are_fired = False
+    # Allow local test servers (127.0.0.1 / localhost) if any test spins one up,
+    # while blocking all external network HTTP requests.
+    mock.add_passthru("http://127.0.0.1")
+    mock.add_passthru("http://localhost")
+    mock.start()
+    try:
+        yield mock
+    finally:
+        try:
+            mock.stop()
+        except RuntimeError:
+            pass
+        mock.reset()
 
 
 @pytest.fixture(autouse=True)

@@ -3,6 +3,7 @@
 ## Test Suites
 
 - **Python (`pytest`):** `tests/test_*.py` (configured via `pytest.ini`).
+- **Offline Network Guard:** `tests/conftest.py` enables an autouse `responses` HTTP guard (`TEST_BLOCK_NETWORK=true` by default in `config.py`) so unmocked outbound `requests` calls fail immediately offline. Install dev dependencies via `.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt`.
 - **JavaScript (`node:test`):** `tests/*.test.cjs` (`auto_continue.test.cjs`, `backend_health.test.cjs`, `source_selector.test.cjs`, `source_selector_isolation.test.cjs`).
 
 ## Recommended Commands

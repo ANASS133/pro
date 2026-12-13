@@ -804,37 +804,48 @@ class PDFService:
         if layout_options and layout_options.get('scale'):
             cdp_options['scale'] = max(0.1, min(2.0, float(layout_options['scale'])))
 
-        try:
-            from .browser_pool import browser_pool
-            pdf_raw_data = browser_pool.render_html_to_pdf(str(document), print_options=cdp_options)
-            reader = PdfReader(io.BytesIO(pdf_raw_data))
-        except Exception as pool_err:
-            logger.warning(f"Browser pool rendering failed ({pool_err}); falling back to one-shot browser.")
-            browser_name, binary = find_browser()
-            options = new_options(browser_name)
-            if binary:
-                options.binary_location = binary
-            options.add_argument('--headless=new')
-            options.add_argument('--disable-gpu')
-            options.add_argument('--no-first-run')
-            driver = start_driver(browser_name, options)
+        reader = None
+        from .weasyprint_renderer import render_html_with_weasyprint, resolve_pdf_renderer
+        if resolve_pdf_renderer() == "weasyprint":
             try:
-                driver.set_page_load_timeout(30)
-                driver.set_script_timeout(30)
-                driver.execute_cdp_cmd('Emulation.setEmulatedMedia', {'media': 'print'})
-                encoded = base64.b64encode(str(document).encode('utf-8')).decode('ascii')
-                driver.get('data:text/html;charset=utf-8;base64,' + encoded)
-                driver.execute_async_script('''
-                    const done = arguments[arguments.length - 1];
-                    Promise.all([document.fonts.ready, ...Array.from(document.images, img =>
-                        img.complete ? Promise.resolve() : new Promise(resolve => {
-                            img.onload = resolve; img.onerror = resolve;
-                        }))]).then(() => done());
-                ''')
-                result = driver.execute_cdp_cmd('Page.printToPDF', cdp_options)
-                reader = PdfReader(io.BytesIO(base64.b64decode(result['data'])))
-            finally:
-                driver.quit()
+                pdf_raw_data = render_html_with_weasyprint(str(document))
+                reader = PdfReader(io.BytesIO(pdf_raw_data))
+            except Exception as wp_err:
+                logger.warning(f"WeasyPrint rendering failed ({wp_err}); falling back to Selenium.")
+                reader = None
+
+        if reader is None:
+            try:
+                from .browser_pool import browser_pool
+                pdf_raw_data = browser_pool.render_html_to_pdf(str(document), print_options=cdp_options)
+                reader = PdfReader(io.BytesIO(pdf_raw_data))
+            except Exception as pool_err:
+                logger.warning(f"Browser pool rendering failed ({pool_err}); falling back to one-shot browser.")
+                browser_name, binary = find_browser()
+                options = new_options(browser_name)
+                if binary:
+                    options.binary_location = binary
+                options.add_argument('--headless=new')
+                options.add_argument('--disable-gpu')
+                options.add_argument('--no-first-run')
+                driver = start_driver(browser_name, options)
+                try:
+                    driver.set_page_load_timeout(30)
+                    driver.set_script_timeout(30)
+                    driver.execute_cdp_cmd('Emulation.setEmulatedMedia', {'media': 'print'})
+                    encoded = base64.b64encode(str(document).encode('utf-8')).decode('ascii')
+                    driver.get('data:text/html;charset=utf-8;base64,' + encoded)
+                    driver.execute_async_script('''
+                        const done = arguments[arguments.length - 1];
+                        Promise.all([document.fonts.ready, ...Array.from(document.images, img =>
+                            img.complete ? Promise.resolve() : new Promise(resolve => {
+                                img.onload = resolve; img.onerror = resolve;
+                            }))]).then(() => done());
+                    ''')
+                    result = driver.execute_cdp_cmd('Page.printToPDF', cdp_options)
+                    reader = PdfReader(io.BytesIO(base64.b64decode(result['data'])))
+                finally:
+                    driver.quit()
 
         if not reader.pages:
             raise ValueError('HTML rendering produced an empty PDF')

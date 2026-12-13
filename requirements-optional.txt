@@ -1,0 +1,2 @@
+# Optional / Heavy Dependencies (exact pinned versions)
+weasyprint==70.0

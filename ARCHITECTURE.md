@@ -12,7 +12,7 @@ scraper/
 │   └── __init__.py         # BLUEPRINTS registry tuple
 ├── services/               # Business logic, background workers, data stores, Excel export, AI providers
 ├── scraper/                # Portal scrapers, contact/form extractors, CAPTCHA solvers, rate limiters
-├── pdf_generator/          # ReportLab & template-based PDF rendering engine
+├── pdf_generator/          # ReportLab & HTML-to-PDF (WeasyPrint/Selenium) rendering engine
 ├── templates/              # Jinja2 templates (app_shell.html, partials/, legacy progress/captcha pages)
 ├── static/                 # Frontend SPA (static/spa/sections/*.js, static/spa/css/*.css, shared_nav.*)
 ├── ai-job-autofill/        # Node.js autofill bridge & Chrome extension

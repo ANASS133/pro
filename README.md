@@ -33,6 +33,11 @@ docker run --rm -p 127.0.0.1:8080:8080 reacherhq/check-if-email-exists:latest
 ```
 Then set `EMAIL_VERIFICATION_ENABLED=true` and `REACHER_URL=http://127.0.0.1:8080` in `.env`.
 
+### Optional: WeasyPrint HTML-to-PDF Renderer
+JobScout supports WeasyPrint as an alternative to headless Chrome/Selenium for HTML cover letter PDFs (`PDF_RENDERER=auto|weasyprint|selenium` in `.env`).
+- Install optional Python dependency: `.\.venv\Scripts\python.exe -m pip install -r requirements-optional.txt`
+- **Windows requirement:** WeasyPrint requires Pango/GTK3 native libraries (e.g. via MSYS2 `mingw-w64-x86_64-pango` or the GTK3-for-Windows runtime on `PATH`). When GTK3/Pango is absent, `PDF_RENDERER=auto` (and even `weasyprint`) falls back cleanly to Selenium/Chrome. ReportLab overlay rendering is unchanged.
+
 ## Documentation Index
 
 - [AGENTS.md](AGENTS.md) — Rules, conventions, and entry points for AI coding agents

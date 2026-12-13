@@ -26,3 +26,7 @@
 ## Email Verification (`reacherhq/check-if-email-exists`)
 - Disabled by default (`EMAIL_VERIFICATION_ENABLED=false`). Run the standalone Docker service (`docker run --rm -p 127.0.0.1:8080:8080 reacherhq/check-if-email-exists:latest`) and set `EMAIL_VERIFICATION_ENABLED=true` + `REACHER_URL=http://127.0.0.1:8080`.
 - If the Docker container is stopped or times out (`REACHER_TIMEOUT_SECONDS=5.0`), recipients are marked `unknown` and bulk email sending is never blocked.
+
+## WeasyPrint PDF Renderer on Windows
+- Controlled by `PDF_RENDERER=auto|weasyprint|selenium` in `config.py`.
+- If `import weasyprint` fails with `OSError: cannot load library 'libgobject-2.0-0'`, install the GTK3/Pango Windows runtime (or MSYS2 `mingw-w64-x86_64-pango` added to `PATH`), or set `PDF_RENDERER=selenium`. In `auto` mode, JobScout automatically falls back to Selenium/Chrome.

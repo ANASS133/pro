@@ -114,11 +114,29 @@ def _save_search_runs_to_disk() -> None:
 
 
 def _load_search_runs_from_disk() -> Dict:
-    if not SEARCH_RUNS_FILE.exists():
-        return {}
+    merged: Dict[str, Any] = {}
+    import sys
+
+    app_mod = sys.modules.get("app")
+    legacy_path = getattr(app_mod, "SEARCH_RUNS_STORE_PATH", None) if app_mod is not None else None
+    if legacy_path is None:
+        legacy_path = Path("data") / "progress" / "search_runs.json"
     try:
-        with SEARCH_RUNS_FILE.open("r", encoding="utf-8") as f:
-            return json.load(f)
+        legacy_p = Path(legacy_path)
+        if legacy_p.exists() and legacy_p.resolve() != SEARCH_RUNS_FILE.resolve():
+            with legacy_p.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                merged.update(data)
     except Exception as exc:
-        logger.warning("Could not load search runs: %s", exc)
-        return {}
+        logger.warning("Could not load legacy search runs: %s", exc)
+
+    if SEARCH_RUNS_FILE.exists():
+        try:
+            with SEARCH_RUNS_FILE.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                merged.update(data)
+        except Exception as exc:
+            logger.warning("Could not load search runs: %s", exc)
+    return merged

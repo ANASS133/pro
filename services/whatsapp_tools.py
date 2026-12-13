@@ -347,9 +347,9 @@ class WhatsAppToolRegistry:
         if not profession_query:
             return {"success": False, "error": "Bitte geben Sie einen Berufsnamen an."}
 
-        # Query live auto_extraction_exports via app helper
+        # Query live auto_extraction_exports via excel_export_service
         try:
-            from app import _list_auto_extraction_export_files
+            from services.excel_export_service import _list_auto_extraction_export_files
             available_exports = _list_auto_extraction_export_files()
         except Exception:
             available_exports = []

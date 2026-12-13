@@ -75,18 +75,18 @@
 </head>
 <body>
     <nav class="navbar">
-        <a href="{{ url_for('index') }}" class="nav-link active">Get Emails</a>
-        <a href="{{ url_for('firebase_page') }}" class="nav-link">Firebase</a>
-        <a href="{{ url_for('money') }}" class="nav-link">Money</a>
-        <a href="{{ url_for('create_anschreibens') }}" class="nav-link">Create Anschreibens</a>
-        <a href="{{ url_for('send_emails') }}" class="nav-link">Send Emails</a>
-        <a href="{{ url_for('dashboard') }}" class="nav-link">Dashboard</a>
-        <a href="{{ url_for('ausbildungen') }}" class="nav-link">Ausbildungen</a>
+        <a href="{{ url_for('pages.index') }}" class="nav-link active">Get Emails</a>
+        <a href="{{ url_for('pages.firebase_page') }}" class="nav-link">Firebase</a>
+        <a href="{{ url_for('pages.money') }}" class="nav-link">Money</a>
+        <a href="{{ url_for('cover_letters.create_anschreibens') }}" class="nav-link">Create Anschreibens</a>
+        <a href="{{ url_for('email_campaigns.send_emails') }}" class="nav-link">Send Emails</a>
+        <a href="{{ url_for('pages.dashboard') }}" class="nav-link">Dashboard</a>
+        <a href="{{ url_for('pages.ausbildungen') }}" class="nav-link">Ausbildungen</a>
     </nav>
     <div class="error-box">
         <h1>Oops! Something went wrong</h1>
         <p>{{ error }}</p>
-        <a href="{{ url_for('index') }}" class="button">Try Again</a>
+        <a href="{{ url_for('pages.index') }}" class="button">Try Again</a>
     </div>
 </body>
 </html>

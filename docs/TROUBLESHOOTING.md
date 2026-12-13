@@ -1,0 +1,18 @@
+# Troubleshooting
+
+## Startup & Blueprint Issues
+- **`BuildError` in Jinja templates (`Could not build url for endpoint ...`):** Ensure `url_for()` uses Blueprint-qualified endpoint names (e.g. `pages.index`, `cover_letters.create_anschreibens`, `email_campaigns.send_emails`, `search.search`).
+- **Circular import on startup:** Never import `app` or `routes.*` from `services/`. Use `_app_override(name, default)` for runtime test-patch hooks and `routes/__init__.py` for Blueprint registration.
+
+## Auto-Extract Contacts & CAPTCHA
+- **Job stuck in `Running` after crash/restart:** `app.py` resets stale running jobs on startup (`_load_auto_extraction_jobs_from_disk()`). You can also stop/resume via `/api/inline/auto-jobs/stop/<job_id>` or `/continue/<job_id>`.
+- **TrueCaptcha returns `503`:** Set `TRUECAPTCHA_USERID` and `TRUECAPTCHA_APIKEY` in `.env` and restart the server.
+- **Wrong Excel rows downloaded:** Pass `search_run_id` or `job_id` explicitly; verify `filter` query param (`all`, `email`, `form`, `both`).
+
+## AI Generation & PDF
+- **503 / `API_KEY_INVALID` during Anschreiben generation:** Verify `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env` or `/ai-settings`, and test via `POST /api/ai/test-connection`.
+- **Missing autofill bridge:** Ensure `ai-job-autofill/server/server.js` is running if using Chrome extension live form filling.
+
+## Windows PowerShell Notes
+- Use `;` instead of `&&` when chaining commands in Windows PowerShell 5.1.
+- Always invoke Python through `.\.venv\Scripts\python.exe`.

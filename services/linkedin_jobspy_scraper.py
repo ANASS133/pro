@@ -1808,7 +1808,7 @@ class LinkedInJobSpyManager:
                     return
             except Exception:
                 pass
-            from routes.search import _save_auto_extraction_export_records
+            from services.excel_export_service import _save_auto_extraction_export_records
             _save_auto_extraction_export_records(merged, entry["title"], fallback_slug=entry["id"])
         except Exception as exc:
             logger.debug("Could not merge LinkedIn results into card '%s': %s", keyword, exc)

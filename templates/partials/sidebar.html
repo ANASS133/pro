@@ -25,7 +25,7 @@
             <nav class="sidebar-nav">
                 <div class="nav-group">
                     <span class="nav-group-label">Discovery</span>
-                    <a href="{{ url_for('index') }}" data-section-link="search" title="Find Emails">
+                    <a href="{{ url_for('pages.index') }}" data-section-link="search" title="Find Emails">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <circle cx="11" cy="11" r="8"></circle>
@@ -33,7 +33,7 @@
                         </svg>
                         <span class="nav-text">Find Emails</span>
                     </a>
-                    <a href="{{ url_for('ausbildungen') }}" data-section-link="ausbildungen" title="Apprenticeships">
+                    <a href="{{ url_for('pages.ausbildungen') }}" data-section-link="ausbildungen" title="Apprenticeships">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M22 10v6M2 10l10-5 10 5-10 5z"></path>
@@ -45,7 +45,7 @@
 
                 <div class="nav-group">
                     <span class="nav-group-label">Outreach</span>
-                    <a href="{{ url_for('create_anschreibens') }}" data-section-link="create-anschreibens"
+                    <a href="{{ url_for('cover_letters.create_anschreibens') }}" data-section-link="create-anschreibens"
                         title="Cover Letters (PDF)">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -57,7 +57,7 @@
                         </svg>
                         <span class="nav-text">Cover Letters</span>
                     </a>
-                    <a href="{{ url_for('send_emails') }}" data-section-link="send-emails" title="Send Emails">
+                    <a href="{{ url_for('email_campaigns.send_emails') }}" data-section-link="send-emails" title="Send Emails">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z">
@@ -70,7 +70,7 @@
 
                 <div class="nav-group">
                     <span class="nav-group-label">Management</span>
-                    <a href="{{ url_for('dashboard') }}" data-section-link="dashboard" title="Dashboard">
+                    <a href="{{ url_for('pages.dashboard') }}" data-section-link="dashboard" title="Dashboard">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <rect x="3" y="3" width="7" height="9"></rect>
@@ -80,7 +80,7 @@
                         </svg>
                         <span class="nav-text">Dashboard</span>
                     </a>
-                    <a href="{{ url_for('supabase_page') }}" data-section-link="supabase" title="Applications">
+                    <a href="{{ url_for('pages.supabase_page') }}" data-section-link="supabase" title="Applications">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
@@ -89,7 +89,7 @@
                         </svg>
                         <span class="nav-text">Applications</span>
                     </a>
-                    <a href="{{ url_for('money') }}" data-section-link="money" title="Revenue & Money">
+                    <a href="{{ url_for('pages.money') }}" data-section-link="money" title="Revenue & Money">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <line x1="12" y1="1" x2="12" y2="23"></line>

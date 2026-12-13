@@ -513,13 +513,13 @@
 </head>
 <body>
     <nav class="navbar">
-        <a href="{{ url_for('index') }}" class="nav-link active">E-Mails finden</a>
-        <a href="{{ url_for('firebase_page') }}" class="nav-link">Firebase</a>
-        <a href="{{ url_for('money') }}" class="nav-link">Money</a>
-        <a href="{{ url_for('create_anschreibens') }}" class="nav-link">Anschreiben erstellen</a>
-        <a href="{{ url_for('send_emails') }}" class="nav-link">E-Mails senden</a>
-        <a href="{{ url_for('dashboard') }}" class="nav-link">Dashboard</a>
-        <a href="{{ url_for('ausbildungen') }}" class="nav-link">Ausbildungen</a>
+        <a href="{{ url_for('pages.index') }}" class="nav-link active">E-Mails finden</a>
+        <a href="{{ url_for('pages.firebase_page') }}" class="nav-link">Firebase</a>
+        <a href="{{ url_for('pages.money') }}" class="nav-link">Money</a>
+        <a href="{{ url_for('cover_letters.create_anschreibens') }}" class="nav-link">Anschreiben erstellen</a>
+        <a href="{{ url_for('email_campaigns.send_emails') }}" class="nav-link">E-Mails senden</a>
+        <a href="{{ url_for('pages.dashboard') }}" class="nav-link">Dashboard</a>
+        <a href="{{ url_for('pages.ausbildungen') }}" class="nav-link">Ausbildungen</a>
     </nav>
 
     <div class="container">
@@ -530,7 +530,7 @@
 
         <div class="unified-search-wrapper" style="max-width: 900px; margin: 0 auto 20px;">
             <div class="search-card unified-search-card">
-                <form id="search_form_1" action="{{ url_for('search') }}" method="POST" style="display:flex; flex-direction:column; gap:16px;">
+                <form id="search_form_1" action="{{ url_for('search.search') }}" method="POST" style="display:flex; flex-direction:column; gap:16px;">
                     <!-- Row 1: Search Mode Segmented Control -->
                     <div class="form-group" style="margin-bottom:0;">
                         <label style="margin-bottom:6px;">Suchmodus</label>

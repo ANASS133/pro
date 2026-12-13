@@ -34,7 +34,21 @@ from services.pdf_session_store import (
     save_email_transfer_session,
 )
 from services.ai_provider_manager import ai_manager
+from services.app_helpers import (
+    _extract_company_from_row,
+    _extract_email_from_row,
+    _has_meaningful_text,
+    _is_valid_email,
+    _normalize_pdf_base_name,
+    _render_app_shell,
+    _sanitize_pdf_name,
+)
 from services.cover_letter_engine import CoverLetterEngine
+from services.excel_export_service import (
+    _build_job_dedupe_key,
+    _list_auto_extraction_export_files,
+    _prepare_download_jobs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,98 +58,6 @@ cover_letters_bp = Blueprint("cover_letters", __name__)
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
-
-def _render_app_shell(initial_section: str = "create-anschreibens"):
-    supabase_url = os.getenv("SUPABASE_URL", "")
-    supabase_anon_key = os.getenv("SUPABASE_ANON_KEY", "")
-    return render_template(
-        "app_shell.html",
-        initial_section=initial_section,
-        supabase_url=supabase_url,
-        supabase_anon_key=supabase_anon_key,
-    )
-
-
-def _has_meaningful_text(value: Any) -> bool:
-    if not value:
-        return False
-    val_str = str(value).strip()
-    return bool(re.search(r"[a-zA-Z0-9äöüÄÖÜß]", val_str))
-
-
-def _normalize_pdf_base_name(value: Any, fallback: str) -> str:
-    raw = str(value or "").strip()
-    clean = re.sub(r'[\\/*?:"<>|]', "", raw)
-    clean = re.sub(r"\s+", "_", clean).strip("_.")
-    return clean or fallback
-
-
-def _sanitize_pdf_name(value: Any, fallback: str) -> str:
-    return _normalize_pdf_base_name(value, str(fallback or "").strip() or "dokument")
-
-
-def _extract_email_from_row(row: Dict) -> str:
-    if not isinstance(row, dict):
-        return ""
-    for k in ["email", "e-mail", "E-Mail", "EMail", "recipient", "Empfänger"]:
-        val = row.get(k)
-        if val and "@" in str(val):
-            return str(val).strip()
-    return ""
-
-
-def _extract_company_from_row(row: Dict) -> str:
-    if not isinstance(row, dict):
-        return ""
-    for k in ["company", "Unternehmen", "Firma", "arbeitgeber", "arbeitsgeber"]:
-        val = row.get(k)
-        if val:
-            return str(val).strip()
-    return ""
-
-
-def _is_valid_email(value: Any) -> bool:
-    if not value:
-        return False
-    val = str(value).strip()
-    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", val))
-
-
-def _build_job_dedupe_key(job: Dict) -> str:
-    if not isinstance(job, dict):
-        return f"invalid:{id(job)}"
-    for id_field in ("refnr", "job_id", "reference", "id", "external_id"):
-        val = job.get(id_field)
-        if val:
-            source = str(job.get("source") or "").strip().lower()
-            return f"ref:{source}:{str(val).strip().lower()}"
-    company = str(job.get("company") or "").strip().lower()
-    title = str(job.get("title") or "").strip().lower()
-    loc = str(job.get("city") or job.get("location") or "").strip().lower()
-    start = str(job.get("start_date") or "").strip().lower()
-    if company and title:
-        return f"tuple:{company}|{title}|{loc}|{start}"
-    url = str(job.get("apply_url") or job.get("form_link") or job.get("url") or "").strip().lower()
-    if url:
-        return f"url:{url}"
-    return f"raw:{hash(frozenset(str(k)+':'+str(v) for k,v in job.items() if isinstance(v, (str,int,float))))}"
-
-
-def _prepare_download_jobs(jobs: List[Dict]) -> List[Dict]:
-    from scraper.application_form_discovery import normalize_job_opportunity_row
-    prepared = []
-    seen = set()
-    for j in jobs:
-        if not isinstance(j, dict):
-            continue
-        row = normalize_job_opportunity_row(j)
-        key = _build_job_dedupe_key(row)
-        if key in seen:
-            continue
-        seen.add(key)
-        prepared.append(row)
-    return prepared
-
 
 def _build_pdf_autoload_session_payload(source: str = "latest") -> Tuple[Dict, int]:
     from services.search_state import search_cache
@@ -234,9 +156,6 @@ def _build_pdf_application_session_payload(application_payload: Dict, applicatio
     return payload, 200
 
 
-_EXPORT_ROW_COUNT_CACHE: Dict[Tuple[str, int, int], Optional[int]] = {}
-
-
 def _format_export_domain_name(file_path: Path) -> str:
     stem = str(file_path.stem or "").strip()
     stem = re.sub(r"^\d{8}_\d{6}_", "", stem)
@@ -246,74 +165,6 @@ def _format_export_domain_name(file_path: Path) -> str:
     if not clean:
         return file_path.name
     return clean[0].upper() + clean[1:]
-
-
-def _count_export_rows_fast(file_path: Path, mtime_ns: int, size: int) -> Optional[int]:
-    cache_key = (str(file_path), mtime_ns, size)
-    if cache_key in _EXPORT_ROW_COUNT_CACHE:
-        return _EXPORT_ROW_COUNT_CACHE[cache_key]
-
-    count: Optional[int] = None
-    suffix = file_path.suffix.lower()
-    try:
-        if suffix == ".csv":
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as fh:
-                lines = sum(1 for _ in fh)
-            count = max(0, lines - 1)
-        elif suffix in (".xlsx", ".xlsm"):
-            import openpyxl
-            wb = openpyxl.load_workbook(str(file_path), read_only=True, data_only=True)
-            try:
-                ws = wb.active
-                max_row = ws.max_row
-                if max_row is None or int(max_row) <= 1:
-                    max_row = sum(1 for _ in ws.iter_rows(values_only=True))
-                count = max(0, int(max_row) - 1)
-            finally:
-                wb.close()
-        elif suffix == ".xls":
-            df = pd.read_excel(str(file_path))
-            count = int(len(df))
-    except Exception:
-        count = None
-
-    _EXPORT_ROW_COUNT_CACHE[cache_key] = count
-    return count
-
-
-def _list_auto_extraction_export_files() -> List[Dict[str, Any]]:
-    candidates: List[Tuple[int, Path, Any]] = []
-    seen_names: Set[str] = set()
-    for ed in EXPORT_SEARCH_DIRS:
-        if not ed.exists():
-            continue
-        for p in ed.glob("*.*"):
-            if not p.is_file() or p.suffix.lower() not in (".xlsx", ".xls", ".csv"):
-                continue
-            if p.name in seen_names:
-                continue
-            try:
-                stat = p.stat()
-                seen_names.add(p.name)
-                candidates.append((stat.st_mtime_ns, p, stat))
-            except OSError:
-                continue
-
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    files: List[Dict[str, Any]] = []
-    for mtime_ns, p, stat in candidates:
-        row_count = _count_export_rows_fast(p, mtime_ns, stat.st_size)
-        files.append({
-            "filename": p.name,
-            "domain_name": _format_export_domain_name(p),
-            "row_count": row_count,
-            "row_count_display": row_count if row_count is not None else "N/A",
-            "modified_at": datetime.fromtimestamp(stat.st_mtime).strftime("%d.%m.%Y %H:%M"),
-            "size_kb": round(stat.st_size / 1024, 1),
-            "size": stat.st_size,
-            "updated_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
-        })
-    return files
 
 
 # ---------------------------------------------------------------------------

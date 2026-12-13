@@ -164,16 +164,16 @@
 </head>
 <body>
     <nav class="navbar">
-        <a href="{{ url_for('index') }}" class="nav-link active">E-Mails finden</a>
-        <a href="{{ url_for('firebase_page') }}" class="nav-link">Firebase</a>
-        <a href="{{ url_for('money') }}" class="nav-link">Money</a>
-        <a href="{{ url_for('create_anschreibens') }}" class="nav-link">Anschreiben erstellen</a>
-        <a href="{{ url_for('send_emails') }}" class="nav-link">E-Mails senden</a>
-        <a href="{{ url_for('dashboard') }}" class="nav-link">Dashboard</a>
-        <a href="{{ url_for('ausbildungen') }}" class="nav-link">Ausbildungen</a>
+        <a href="{{ url_for('pages.index') }}" class="nav-link active">E-Mails finden</a>
+        <a href="{{ url_for('pages.firebase_page') }}" class="nav-link">Firebase</a>
+        <a href="{{ url_for('pages.money') }}" class="nav-link">Money</a>
+        <a href="{{ url_for('cover_letters.create_anschreibens') }}" class="nav-link">Anschreiben erstellen</a>
+        <a href="{{ url_for('email_campaigns.send_emails') }}" class="nav-link">E-Mails senden</a>
+        <a href="{{ url_for('pages.dashboard') }}" class="nav-link">Dashboard</a>
+        <a href="{{ url_for('pages.ausbildungen') }}" class="nav-link">Ausbildungen</a>
     </nav>
     <div class="container">
-        <a href="{{ url_for('index') }}" class="back-button">Zurueck zur Suche</a>
+        <a href="{{ url_for('pages.index') }}" class="back-button">Zurueck zur Suche</a>
 
         <div class="header">
             <h1>Search Results</h1>
@@ -206,7 +206,7 @@
         </div>
 
         <div class="search-again">
-            <form action="{{ url_for('search') }}" method="POST" class="search-row">
+            <form action="{{ url_for('search.search') }}" method="POST" class="search-row">
                 <input type="hidden" name="mode" value="{{ mode or 'ausbildung' }}">
                 <input type="hidden" name="source" value="{{ source or 'all' }}">
                 <input type="hidden" name="radius" value="{{ radius or '' }}">

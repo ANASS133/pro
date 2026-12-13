@@ -10,10 +10,15 @@
     <link
         href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap"
         rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='spa/app.css') }}?v=25.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='spa/app.css') }}?v=29.0">
+    <link rel="stylesheet" href="{{ url_for('static', filename='spa/css/backend-health.css') }}?v=1.0">
 </head>
 
 <body>
+    <div id="backend-connection-warning" class="backend-connection-warning" role="alert" aria-live="assertive" hidden>
+        <strong id="backend-connection-heading">Backend Offline</strong>
+        <span id="backend-connection-message"></span>
+    </div>
     <div class="spa-shell" data-initial-section="{{ initial_section }}">
         {% include "partials/sidebar.html" %}
 
@@ -41,7 +46,6 @@
 
                 {% include "partials/sections/whatsapp.html" %}
 
-                {% include "partials/sections/conductor.html" %}
 
             </div>
         </main>
@@ -56,20 +60,21 @@
         window.SUPABASE_URL = window.SUPABASE_CONFIG.url;
         window.SUPABASE_ANON_KEY = window.SUPABASE_CONFIG.anonKey;
     </script>
+    <script src="{{ url_for('static', filename='spa/backend-health.js') }}?v=1.0"></script>
     <script src="{{ url_for('static', filename='spa/utils.js') }}?v=2.2"></script>
     <script src="{{ url_for('static', filename='spa/supabase-client.js') }}?v=2.2"></script>
-    <script src="{{ url_for('static', filename='spa/sections/search.js') }}?v=8.0"></script>
+    <script src="{{ url_for('static', filename='spa/source-selector.js') }}?v=2.2"></script>
+    <script src="{{ url_for('static', filename='spa/sections/search.js') }}?v=9.7"></script>
     <script src="{{ url_for('static', filename='spa/sections/dashboard.js') }}?v=2.2"></script>
     <script src="{{ url_for('static', filename='spa/sections/supabase.js') }}?v=2.2"></script>
     <script src="{{ url_for('static', filename='spa/sections/money.js') }}?v=3.0"></script>
-    <script src="{{ url_for('static', filename='spa/sections/ausbildungen.js') }}?v=4.0"></script>
+    <script src="{{ url_for('static', filename='spa/sections/ausbildungen.js') }}?v=4.3"></script>
     <script src="{{ url_for('static', filename='spa/sections/create-anschreibens.js') }}?v=2.2"></script>
     <script src="{{ url_for('static', filename='spa/sections/send-emails.js') }}?v=2.2"></script>
     <script src="{{ url_for('static', filename='spa/sections/autofill-hub.js') }}?v=2.2"></script>
-    <script src="{{ url_for('static', filename='spa/sections/ai-settings.js') }}?v=1.0"></script>
+    <script src="{{ url_for('static', filename='spa/sections/ai-settings.js') }}?v=1.1"></script>
     <script src="{{ url_for('static', filename='spa/sections/whatsapp.js') }}?v=1.0"></script>
-    <script src="{{ url_for('static', filename='spa/sections/conductor.js') }}?v=4.0"></script>
-    <script src="{{ url_for('static', filename='spa/app.js') }}?v=2.2"></script>
+    <script src="{{ url_for('static', filename='spa/app.js') }}?v=2.5"></script>
     <script src="{{ url_for('static', filename='auto_continue.js') }}" defer></script>
 </body>
 

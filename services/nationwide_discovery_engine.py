@@ -1,45 +1,49 @@
 """
-JobScout — Nationwide Google Maps / OSM Discovery & Verification Engine
-========================================================================
-Comprehensive discovery engine covering all of Germany:
+JobScout — Nationwide Google Maps Discovery & Verification Engine
+=================================================================
+Comprehensive discovery engine covering all of Germany using gosom/google-maps-scraper:
 - Großstädte, Mittelstädte, Kleinstädte, and rural Landkreise/Gemeinden
 - Separates Discovery Queue from Verification Queue
 - Independent non-blocking background execution
 - Persistent checkpointing & resume capabilities
-- Controlled request pacing & rate-limit resilience
+- Configurable concurrency & cancellation support
 - Live multi-dimensional progress metrics
 """
 
 import logging
 import random
-import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from services.geographic_batching import geographic_batching
 from services.geographic_checkpoint_manager import geographic_checkpoint_manager
+from services.gosom_maps_scraper import (
+    GosomMapsScraper,
+    clamp_concurrency,
+    clamp_depth,
+    get_profession_search_terms,
+)
 from services.profession_intelligence import profession_intelligence
-from scraper.overpass_scraper import OverpassBusinessScraper
 
 logger = logging.getLogger(__name__)
 
 
 class NationwideDiscoveryEngine:
     """
-    Orchestrates nationwide discovery and verification across German regions,
-    cities, small towns, and rural municipalities.
+    Orchestrates nationwide Google Maps discovery and verification across German
+    regions, cities, small towns, and rural municipalities.
     """
 
     def __init__(
         self,
         checkpoint_manager=None,
-        overpass_scraper=None,
+        maps_scraper=None,
     ):
         self.checkpoints = checkpoint_manager or geographic_checkpoint_manager
-        self.scraper = overpass_scraper or OverpassBusinessScraper()
+        self.scraper = maps_scraper or GosomMapsScraper()
         self.active_jobs: Dict[str, Dict[str, Any]] = {}
         self.lock = threading.Lock()
 
@@ -54,52 +58,38 @@ class NationwideDiscoveryEngine:
         max_businesses_per_region: int = 25,
         max_total_businesses: int = 300,
         verify_websites: bool = True,
+        concurrency: Optional[int] = None,
+        depth: int = 1,
         on_business_discovered: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_business_verified: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_metrics_update: Optional[Callable[[Dict[str, Any]], None]] = None,
         resume_existing: bool = False,
     ) -> Dict[str, Any]:
         """
-        Launches nationwide discovery in an independent background daemon thread.
+        Launches nationwide Google Maps discovery in an independent background daemon thread.
         Does not block standard job portals.
         """
         with self.lock:
-            # Check if job is already running
             existing = self.active_jobs.get(search_id)
             if existing and existing.get("is_running"):
                 logger.info("Nationwide discovery job '%s' already running", search_id)
                 return existing
 
-        # 1. Resolve AI Employer Categories & high-fidelity OSM tags
         prof_info = profession_intelligence.classify_profession(keyword)
         clean_keyword = prof_info.get("normalized_profession") or keyword
 
-        cats_to_use: List[str] = []
-        if custom_categories:
-            cats_to_use = [str(c).strip() for c in custom_categories if str(c).strip()]
-        elif categories:
-            cats_to_use = [str(c).strip() for c in categories if str(c).strip()]
-        elif prof_info.get("employer_categories"):
-            cats_to_use = [
-                cat.get("search_term") or cat.get("category")
-                for cat in prof_info.get("employer_categories", [])
-            ]
-        if not cats_to_use:
-            cats_to_use = [clean_keyword]
-
-        resolution = profession_intelligence.resolve_osm_tags_for_categories(
-            cats_to_use, profession_context=prof_info
+        cats_to_use = get_profession_search_terms(
+            keyword,
+            custom_categories=custom_categories if custom_categories is not None else categories,
         )
-        resolved_osm_tags = resolution.get("resolved_tags", [])
-        unresolved_cats = resolution.get("unresolved_categories", [])
+        if not cats_to_use:
+            raise ValueError("No specific employer categories available; select a profession or add custom categories")
 
-        # 2. Generate Geographic Coverage Plan
         plan = geographic_batching.get_nationwide_coverage_plan(
             location=location, max_regions=max_regions
         )
         regions = plan.get("regions", [])
 
-        # 3. Create or Resume Checkpoint
         checkpoint = None
         if resume_existing:
             checkpoint = self.checkpoints.resume_checkpoint(search_id)
@@ -110,7 +100,7 @@ class NationwideDiscoveryEngine:
                 profession=clean_keyword,
                 categories=cats_to_use,
                 regions=regions,
-                resolved_osm_tags=resolved_osm_tags,
+                search_queries=cats_to_use,
                 scope=plan.get("scope", "nationwide"),
                 location=location,
             )
@@ -118,10 +108,11 @@ class NationwideDiscoveryEngine:
         job_state: Dict[str, Any] = {
             "search_id": search_id,
             "keyword": clean_keyword,
+            "raw_keyword": keyword,
             "location": location,
             "categories": cats_to_use,
-            "resolved_osm_tags": resolved_osm_tags,
-            "unresolved_categories": unresolved_cats,
+            "concurrency": clamp_concurrency(concurrency, default=getattr(self.scraper, "concurrency", 2)),
+            "depth": clamp_depth(depth, default=1),
             "plan": plan,
             "max_businesses_per_region": max_businesses_per_region,
             "max_total_businesses": max_total_businesses,
@@ -156,7 +147,6 @@ class NationwideDiscoveryEngine:
         with self.lock:
             self.active_jobs[search_id] = job_state
 
-        # Launch background runner thread
         thread = threading.Thread(
             target=self._run_discovery_loop,
             args=(search_id, on_business_discovered, on_business_verified, on_metrics_update),
@@ -166,14 +156,14 @@ class NationwideDiscoveryEngine:
         thread.start()
 
         logger.info(
-            "Launched background nationwide discovery job '%s' across %d regions",
+            "Launched background Google Maps nationwide discovery job '%s' across %d regions",
             search_id,
             len(regions),
         )
         return job_state
 
     def stop_job(self, search_id: str) -> bool:
-        """Requests graceful stop of an active discovery job."""
+        """Requests graceful stop of an active discovery job and terminates the scraper process."""
         with self.lock:
             job = self.active_jobs.get(search_id)
             if job:
@@ -182,21 +172,11 @@ class NationwideDiscoveryEngine:
                 job["metrics"]["is_running"] = False
                 job["metrics"]["resume_status"] = "stopped"
                 self.checkpoints.pause_checkpoint(search_id)
+                try:
+                    self.scraper.cancel()
+                except Exception:
+                    pass
                 logger.info("Stop requested for discovery job '%s'", search_id)
-                return True
-        return False
-
-    def pause_job(self, search_id: str) -> bool:
-        """Pauses discovery job and preserves checkpoint."""
-        with self.lock:
-            job = self.active_jobs.get(search_id)
-            if job:
-                job["pause_requested"] = True
-                job["is_running"] = False
-                job["metrics"]["is_running"] = False
-                job["metrics"]["resume_status"] = "paused"
-                self.checkpoints.pause_checkpoint(search_id)
-                logger.info("Paused discovery job '%s'", search_id)
                 return True
         return False
 
@@ -251,16 +231,19 @@ class NationwideDiscoveryEngine:
                 return
 
         regions = job["plan"].get("regions", [])
-        resolved_osm_tags = job["resolved_osm_tags"]
         cats_to_use = job["categories"]
         clean_keyword = job["keyword"]
+        raw_keyword = job.get("raw_keyword") or clean_keyword
         max_per_region = job["max_businesses_per_region"]
         max_total = job["max_total_businesses"]
         verify_websites = job["verify_websites"]
+        concurrency = job.get("concurrency", 2)
+        depth = job.get("depth", 1)
 
-        # Track completed regions to skip if resumed
+        # Track completed regions/queries to skip if resumed
         cp = self.checkpoints.get_checkpoint(search_id)
         scanned_ids: Set[str] = set(cp.get("scanned_regions", []) if cp else [])
+        completed_queries: List[str] = list(cp.get("completed_queries", []) if cp else [])
         pending_regions = [r for r in regions if (r.get("region_id") or r.get("tile_id")) not in scanned_ids]
 
         seen_keys: Set[Tuple[str, str]] = {
@@ -342,51 +325,42 @@ class NationwideDiscoveryEngine:
                 discovered_in_region: List[Dict[str, Any]] = []
                 region_status = "scanned"
                 region_error = None
+                newly_completed_queries: List[str] = []
 
-                # Strategy A: BBox Query (Covers Großstädte, Mittelstädte, Kleinstädte & Dörfer in one spatial slice)
-                if bbox:
-                    try:
-                        batch = self.scraper.search_businesses_bbox(
-                            bbox=bbox,
-                            osm_tags=resolved_osm_tags,
-                            categories=cats_to_use,
-                            limit=max_per_region,
-                            default_city=r_name,
-                        ) or []
-                        for b in batch:
-                            k = (b.get("name", "").lower().strip(), (b.get("website") or b.get("city") or "").lower().strip())
-                            if k not in seen_keys:
-                                seen_keys.add(k)
-                                b["region_id"] = r_id
-                                b["region_name"] = r_name
-                                discovered_in_region.append(b)
-                    except Exception as b_err:
-                        logger.warning("BBox query error for region %s: %s", r_id, b_err)
-                        region_error = str(b_err)
+                try:
+                    reg_res = self.scraper.search_region(
+                        region=reg,
+                        profession=raw_keyword,
+                        categories=cats_to_use,
+                        limit=max_per_region,
+                        concurrency=concurrency,
+                        depth=depth,
+                        extract_emails=True,
+                        stop_check=lambda: bool(job.get("stop_requested") or job.get("pause_requested")),
+                        completed_queries=completed_queries,
+                    )
+                    if isinstance(reg_res, dict):
+                        batch = reg_res.get("businesses") or []
+                        newly_completed_queries = list(reg_res.get("completed_queries") or [])
+                        if reg_res.get("error"):
+                            region_error = str(reg_res.get("error"))
+                        if reg_res.get("cancelled"):
+                            region_status = "deferred"
+                    else:
+                        batch = list(reg_res or [])
 
-                # Strategy B: Municipal sampling across cities, small towns, and rural districts if bbox empty
-                if not discovered_in_region and target_cities:
-                    for target_city in target_cities[:3]:
-                        if job.get("stop_requested") or job.get("pause_requested"):
-                            break
-                        try:
-                            c_batch = self.scraper.search_businesses(
-                                city=target_city,
-                                category=cats_to_use[0] if cats_to_use else "handwerk",
-                                categories=cats_to_use,
-                                osm_tags=resolved_osm_tags,
-                                limit=max(10, max_per_region // 2),
-                                profession_context=clean_keyword,
-                            ) or []
-                            for b in c_batch:
-                                k = (b.get("name", "").lower().strip(), (b.get("website") or b.get("city") or "").lower().strip())
-                                if k not in seen_keys:
-                                    seen_keys.add(k)
-                                    b["region_id"] = r_id
-                                    b["region_name"] = r_name
-                                    discovered_in_region.append(b)
-                        except Exception as c_err:
-                            logger.debug("City query error for %s in %s: %s", target_city, r_name, c_err)
+                    for b in batch:
+                        k = (b.get("name", "").lower().strip(), (b.get("website") or b.get("city") or "").lower().strip())
+                        if k not in seen_keys:
+                            seen_keys.add(k)
+                            b["region_id"] = r_id
+                            b["region_name"] = r_name
+                            discovered_in_region.append(b)
+                    completed_queries.extend(q for q in newly_completed_queries if q not in completed_queries)
+                except Exception as r_err:
+                    logger.warning("Google Maps region query error for %s: %s", r_id, r_err)
+                    region_error = str(r_err)
+                    region_status = "failed" if not discovered_in_region else "scanned"
 
                 # Update job state with newly discovered businesses
                 with self.lock:
@@ -423,6 +397,7 @@ class NationwideDiscoveryEngine:
                     status=region_status,
                     discovered_batch=discovered_in_region,
                     error_msg=region_error,
+                    completed_queries=newly_completed_queries,
                 )
 
                 # Emit incremental discovery callback

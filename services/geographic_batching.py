@@ -12,7 +12,7 @@ adaptive geographic bounding box tiling with zero blind spots.
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -397,8 +397,8 @@ class GeographicBatchingEngine:
         """
         Divides Germany into a spatial grid of geographic bounding boxes (tiles).
         Germany Bounds: Lat 47.27 to 55.06, Lon 5.86 to 15.04.
-        BBox Overpass queries cover 100% of spatial territory, ensuring small villages
-        and rural municipalities are fully included without polygon clipping issues.
+        Geographic tiling covers 100% of Germany, ensuring small villages
+        and rural municipalities are included alongside major cities.
         """
         min_lat, max_lat = 47.27, 55.06
         min_lon, max_lon = 5.86, 15.04

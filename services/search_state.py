@@ -4,11 +4,13 @@ Handles search caching, disk persistence, and search runs tracking.
 """
 
 import json
+import copy
 import logging
+import os
 import threading
-from datetime import datetime
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +54,7 @@ search_cache: Dict[str, Any] = {
 }
 
 search_runs: Dict[str, Dict] = {}
-search_runs_lock = threading.Lock()
+search_runs_lock = threading.RLock()  # re-entrant: savers run while callers hold it
 
 
 def _normalize_published_since(value: str) -> str:
@@ -100,8 +102,13 @@ def _load_search_cache_from_disk() -> Dict:
 
 def _save_search_runs_to_disk() -> None:
     try:
-        with SEARCH_RUNS_FILE.open("w", encoding="utf-8") as f:
-            json.dump(search_runs, f, ensure_ascii=False, indent=2)
+        temporary = SEARCH_RUNS_FILE.with_name(SEARCH_RUNS_FILE.name + "." + uuid.uuid4().hex + ".tmp")
+        with search_runs_lock:
+            serializable = {rid: {k: copy.deepcopy(v) for k, v in run.items() if not str(k).startswith("_")}
+                            for rid, run in search_runs.items() if isinstance(run, dict)}
+            with temporary.open("w", encoding="utf-8") as f:
+                json.dump(serializable, f, ensure_ascii=False, indent=2)
+            os.replace(temporary, SEARCH_RUNS_FILE)
     except Exception as exc:
         logger.warning("Could not persist search runs: %s", exc)
 

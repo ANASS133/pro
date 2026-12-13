@@ -15,7 +15,6 @@ hundreds to thousands of employer websites concurrently with:
 """
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -25,17 +24,13 @@ import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
-from .application_form_discovery import (
-    APPLICATION_BUTTON_KEYWORDS,
-    KNOWN_ATS_DOMAINS,
-    classify_application_method,
-)
+from .application_form_discovery import APPLICATION_BUTTON_KEYWORDS, KNOWN_ATS_DOMAINS
 from .tech_detector import TechDetector
 
 logger = logging.getLogger(__name__)
@@ -348,7 +343,7 @@ class ProxyPoolManager:
     async def _check_node(self, node: ProxyNode):
         t0 = time.perf_counter()
         try:
-            async with httpx.AsyncClient(proxy=node.url, timeout=4.0, verify=False) as client:
+            async with httpx.AsyncClient(proxy=node.url, timeout=4.0, verify=True) as client:
                 resp = await client.get(self.canary_url)
                 lat = (time.perf_counter() - t0) * 1000.0
                 if resp.status_code in (200, 204, 301, 302):
@@ -1056,7 +1051,7 @@ class ParallelDomainEngine:
             limits=limits,
             timeout=timeout,
             headers=headers,
-            verify=False,
+            verify=True,
         ) as client:
             num_workers = self.concurrency_controller.max_concurrency
             tasks = [asyncio.create_task(worker_loop(client)) for _ in range(num_workers)]

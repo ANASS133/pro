@@ -24,7 +24,7 @@ import pytest
 from services.geographic_batching import GERMAN_ADMIN_REGIONS, geographic_batching
 from services.geographic_checkpoint_manager import GeographicCheckpointManager
 from services.nationwide_discovery_engine import NationwideDiscoveryEngine
-from scraper.overpass_scraper import OverpassBusinessScraper
+from services.gosom_maps_scraper import GosomMapsScraper, build_german_queries
 
 
 class TestNationwideDiscovery:
@@ -77,14 +77,14 @@ class TestNationwideDiscovery:
     # 2. Removal of the 15-Business Cap
     def test_removes_15_business_cap(self):
         """Verifies discovery engine processes beyond 15 businesses across multiple regions."""
-        mock_scraper = MagicMock(spec=OverpassBusinessScraper)
+        mock_scraper = MagicMock(spec=GosomMapsScraper)
         # Mock returning 20 businesses in region 1 and 20 in region 2
-        mock_scraper.search_businesses_bbox.side_effect = [
-            [{"name": f"Biz DE-BY {i}", "city": "München", "website": f"https://biz{i}.de"} for i in range(20)],
-            [{"name": f"Biz DE-BW {i}", "city": "Stuttgart", "website": f"https://biz_bw{i}.de"} for i in range(20)],
+        mock_scraper.search_region.side_effect = [
+            {"businesses": [{"name": f"Biz DE-BY {i}", "city": "München", "website": f"https://biz{i}.de"} for i in range(20)], "completed_queries": ["q1"]},
+            {"businesses": [{"name": f"Biz DE-BW {i}", "city": "Stuttgart", "website": f"https://biz_bw{i}.de"} for i in range(20)], "completed_queries": ["q2"]},
         ]
 
-        engine = NationwideDiscoveryEngine(checkpoint_manager=self.cp_mgr, overpass_scraper=mock_scraper)
+        engine = NationwideDiscoveryEngine(checkpoint_manager=self.cp_mgr, maps_scraper=mock_scraper)
 
         job = engine.create_and_start_job(
             search_id="test_cap_removal",
@@ -108,17 +108,17 @@ class TestNationwideDiscovery:
     # 3. Spatial Bounding Box & Geographic Deduplication
     def test_geographic_deduplication_across_overlapping_regions(self):
         """Verifies duplicate businesses appearing in overlapping regions are deduplicated."""
-        mock_scraper = MagicMock(spec=OverpassBusinessScraper)
+        mock_scraper = MagicMock(spec=GosomMapsScraper)
         # Return identical business in both regions
         same_biz = {"name": "Grand Hotel Central", "city": "Berlin", "website": "https://grandhotel.de"}
         unique_biz = {"name": "Boutique Hotel Süd", "city": "München", "website": "https://boutique.de"}
 
-        mock_scraper.search_businesses_bbox.side_effect = [
-            [same_biz],
-            [same_biz, unique_biz],
+        mock_scraper.search_region.side_effect = [
+            {"businesses": [same_biz], "completed_queries": ["q1"]},
+            {"businesses": [same_biz, unique_biz], "completed_queries": ["q2"]},
         ]
 
-        engine = NationwideDiscoveryEngine(checkpoint_manager=self.cp_mgr, overpass_scraper=mock_scraper)
+        engine = NationwideDiscoveryEngine(checkpoint_manager=self.cp_mgr, maps_scraper=mock_scraper)
         engine.create_and_start_job(
             search_id="test_dedup",
             keyword="Hotelfachmann",
@@ -173,13 +173,16 @@ class TestNationwideDiscovery:
     # 5. Separate Discovery Queue from Verification Queue
     def test_discovery_queue_preserves_potential_employers_without_websites(self):
         """Verifies businesses without websites are preserved as POTENTIAL_EMPLOYER."""
-        mock_scraper = MagicMock(spec=OverpassBusinessScraper)
-        mock_scraper.search_businesses_bbox.return_value = [
-            {"name": "Dorfbäckerei Schmidt", "city": "Garmisch", "website": ""},
-            {"name": "Hotel Alpenblick", "city": "Oberstdorf", "website": "https://alpenblick.de"},
-        ]
+        mock_scraper = MagicMock(spec=GosomMapsScraper)
+        mock_scraper.search_region.return_value = {
+            "businesses": [
+                {"name": "Dorfbäckerei Schmidt", "city": "Garmisch", "website": ""},
+                {"name": "Hotel Alpenblick", "city": "Oberstdorf", "website": "https://alpenblick.de"},
+            ],
+            "completed_queries": ["Bäckerei Garmisch"],
+        }
 
-        engine = NationwideDiscoveryEngine(checkpoint_manager=self.cp_mgr, overpass_scraper=mock_scraper)
+        engine = NationwideDiscoveryEngine(checkpoint_manager=self.cp_mgr, maps_scraper=mock_scraper)
         engine.create_and_start_job(
             search_id="test_queue_separation",
             keyword="Bäcker",
@@ -195,20 +198,18 @@ class TestNationwideDiscovery:
         potential_names = [e["name"] for e in status["verified_employers"]]
         assert "Dorfbäckerei Schmidt" in potential_names
 
-    # 6. Overpass BBox Query Builder
-    def test_overpass_query_builder_bbox_support(self):
-        """Verifies build_query constructs spatial bbox query properly."""
-        scraper = OverpassBusinessScraper()
-        bbox = (48.1, 11.4, 48.3, 11.7)
-        q = scraper.build_query(
-            bbox=bbox,
-            categories=["Hotel"],
-            profession_context="Hotelfachmann",
+    # 6. German Query Builder for Google Maps Scraper
+    def test_gosom_german_query_builder_support(self):
+        """Verifies build_german_queries constructs city-paired Google Maps search queries."""
+        qs = build_german_queries(
+            profession="Ausbildung als Hotelfachmann",
+            location="Köln",
+            custom_categories=["Hotel"],
+            max_terms=2,
+            max_cities=1,
         )
-        assert "[bbox:48.1,11.4,48.3,11.7]" in q
-        assert "tourism" in q and "hotel" in q
-        assert "node['craft']" not in q
-        assert "node['office']" not in q
+        assert len(qs) >= 1
+        assert any("Hotel" in q["query"] and "Köln" in q["query"] for q in qs)
 
     # 7. Adaptive Geographic Tiling
     def test_adaptive_geographic_tiles_covers_germany(self):

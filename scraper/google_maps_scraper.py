@@ -240,7 +240,7 @@ class GoogleMapsBusinessScraper:
         # Suppress SSL warnings for flaky business sites
         import urllib3
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        self.http_session.verify = False
+        self.http_session.verify = True
 
         self.opportunity_verifier = GoogleMapsOpportunityVerifier(
             session=self.http_session,
@@ -762,7 +762,7 @@ class GoogleMapsBusinessScraper:
                 url,
                 retries=retries,
                 timeout=CRAWL_TIMEOUT,
-                verify=False,
+                verify=True,
             )
             if resp is not None and resp.status_code == 200:
                 content_type = resp.headers.get("Content-Type", "")
@@ -776,84 +776,6 @@ class GoogleMapsBusinessScraper:
             logger.debug("Failed to fetch %s via safe_http_get: %s", url, exc)
 
         return None
-
-    def process_business(
-        self,
-        business: Dict,
-        *,
-        stop_check=None,
-        verify_opportunities: bool = False,
-        target_title: str = "",
-        job_type: str = "both",
-        client_id: str = "",
-        candidate_profile: Optional[Dict] = None,
-    ) -> Dict:
-        """Full processing: enrich details + extract emails + optionally verify job opportunities."""
-        name = business.get("name", "Unknown")
-
-        try:
-            if stop_check and stop_check():
-                business["status"] = "stopped"
-                return business
-
-            self.enrich_business_details(business)
-            _random_delay(0.5, 1.0)
-
-            website = business.get("website", "")
-            if website:
-                emails = self.extract_emails_from_website(website)
-                new_emails = []
-                with self.lock:
-                    for email in emails:
-                        normalized = _normalize_email(email)
-                        if normalized not in self.global_emails:
-                            self.global_emails.add(normalized)
-                        new_emails.append(normalized)
-
-                    business["emails"] = new_emails
-
-                    if new_emails:
-                        business["status"] = "success"
-                        self.stats["emails_found"] += 1
-                        logger.info("Found %d email(s) for %s", len(new_emails), name)
-                    else:
-                        business["status"] = "no_email"
-                        self.stats["no_email"] += 1
-                        logger.info("No emails for %s", name)
-
-                # Optional Job Opportunity & Ausbildung Verification
-                if verify_opportunities:
-                    self.opportunity_verifier.verify_business_opportunities(
-                        business=business,
-                        target_title=target_title,
-                        job_type=job_type,
-                        client_id=client_id,
-                        candidate_profile=candidate_profile,
-                    )
-                    with self.lock:
-                        vacs = business.get("vacancies") or []
-                        self.stats["vacancies_found"] += len(vacs)
-                        if business.get("primary_url_type") in ("DIRECT_APPLICATION_FORM", "APPLICATION_PORTAL"):
-                            self.stats["forms_found"] += 1
-            else:
-                business["emails"] = []
-                business["status"] = "no_website"
-                with self.lock:
-                    self.stats["no_email"] += 1
-                logger.info("No website for %s", name)
-                if verify_opportunities:
-                    business["primary_verification_status"] = "UNKNOWN"
-                    business["vacancies"] = []
-                    business["vacancies_count"] = 0
-
-        except Exception as exc:
-            logger.error("Error processing %s: %s", name, exc)
-            business["status"] = "error"
-            business["error"] = str(exc)
-            with self.lock:
-                self.stats["failed"] += 1
-
-        return business
 
     def process_businesses_concurrent(
         self,

@@ -1,6 +1,7 @@
 import re
 import html
 from datetime import date
+from typing import Dict, List
 
 from .html_template import is_html_template
 
@@ -139,6 +140,10 @@ class TemplateService:
     def replace_placeholders(self, template, row_data, columns):
         if not template:
             return ""
+        # A complete 'anrede' already contains the addressee; legacy templates that
+        # write '{{anrede}} {{arbeitsgeber}}' must not append the employer name to it.
+        from services.contact_quality import collapse_legacy_greeting
+        template = collapse_legacy_greeting(template, row_data)
 
         builtin_values = self._builtin_values(row_data=row_data)
         escape_values = is_html_template(template)

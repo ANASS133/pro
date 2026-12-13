@@ -194,6 +194,80 @@
                             </div>
                         </div>
 
+                        <!-- BundesAPI (Arbeitsagentur): authorization and technical settings are kept separate -->
+                        <div class="ai-grid-2" id="ba-settings-panel">
+                            <div class="ai-card ai-api-card">
+                                <div class="ai-card-header">
+                                    <div class="ai-card-title-group">
+                                        <div class="ai-title-with-icon">
+                                            <span class="ai-card-icon">🔒</span>
+                                            <h3 class="ai-card-title">BundesAPI authorization</h3>
+                                        </div>
+                                        <p class="ai-card-subtitle">Arbeitsagentur Ausbildung discovery stays off until you confirm.</p>
+                                    </div>
+                                    <span id="ba-auth-badge" class="ai-status-pill pill-inactive">Checking...</span>
+                                </div>
+                                <div class="ai-card-body">
+                                    <p class="ai-help-text">
+                                        The <a href="https://www.arbeitsagentur.de/nutzungsbedingungen" target="_blank" rel="noopener">BA terms of use</a>
+                                        (section 2a(3)) prohibit automated collection in a third-party application without the Bundesagentur's permission.
+                                        Only confirm if you actually hold that permission. No reference or document is stored.
+                                    </p>
+                                    <div class="ai-fallback-bar">
+                                        <label class="ai-fallback-toggle-label" for="ba-auth-confirm">
+                                            <input type="checkbox" id="ba-auth-confirm">
+                                            <span class="ai-fallback-text">
+                                                <strong>I hold Bundesagentur für Arbeit authorization</strong> for automated collection in JobScout and will stay within its scope.
+                                            </span>
+                                        </label>
+                                    </div>
+                                    <span class="ai-help-text" id="ba-auth-meta"></span>
+                                </div>
+                            </div>
+
+                            <div class="ai-card ai-api-card">
+                                <div class="ai-card-header">
+                                    <div class="ai-card-title-group">
+                                        <div class="ai-title-with-icon">
+                                            <span class="ai-card-icon">⚙️</span>
+                                            <h3 class="ai-card-title">BundesAPI technical settings</h3>
+                                        </div>
+                                        <p class="ai-card-subtitle">Request pacing and limits. Use your authorization's lower limits where they apply.</p>
+                                    </div>
+                                </div>
+                                <div class="ai-card-body">
+                                    <div class="ai-form-group">
+                                        <label class="ai-label" for="ba-set-interval">Minimum seconds between requests</label>
+                                        <input type="number" id="ba-set-interval" class="ai-input" min="0.5" max="60" step="0.5">
+                                    </div>
+                                    <div class="ai-form-group">
+                                        <label class="ai-label" for="ba-set-retries">Retries on temporary failures</label>
+                                        <input type="number" id="ba-set-retries" class="ai-input" min="0" max="5" step="1">
+                                    </div>
+                                    <div class="ai-form-group">
+                                        <label class="ai-label" for="ba-set-page-size">Results per page (max)</label>
+                                        <input type="number" id="ba-set-page-size" class="ai-input" min="1" max="100" step="1">
+                                    </div>
+                                    <div class="ai-form-group">
+                                        <label class="ai-label" for="ba-set-max-pages">Pages per category (max)</label>
+                                        <input type="number" id="ba-set-max-pages" class="ai-input" min="1" max="100" step="1">
+                                    </div>
+                                    <div class="ai-form-group">
+                                        <label class="ai-label" for="ba-set-max-results">Default result limit</label>
+                                        <input type="number" id="ba-set-max-results" class="ai-input" min="1" step="1" placeholder="Blank: all accessible results">
+                                    </div>
+                                    <div class="ai-form-group">
+                                        <label class="ai-label" for="ba-set-concurrency">Concurrency</label>
+                                        <input type="text" id="ba-set-concurrency" class="ai-input" value="1 (serial)" disabled>
+                                        <span class="ai-help-text">Fixed: requests run one at a time and only one discovery job runs at once.</span>
+                                    </div>
+                                    <div class="ai-actions-row">
+                                        <button type="button" id="ba-settings-save-btn" class="ai-btn-primary">Save Settings</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
                         <!-- Card 3: Usage Dashboard & Cost Tracking -->
                         <div class="ai-card ai-usage-card">
                             <div class="ai-card-header">

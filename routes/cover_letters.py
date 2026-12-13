@@ -4,7 +4,6 @@ Handles Cover Letter Studio workspace, PDF sessions, template management,
 batch generation, Excel imports, and AI-powered Anschreiben generation/refinement.
 """
 
-import copy
 import io
 import json
 import logging
@@ -24,17 +23,14 @@ from werkzeug.utils import secure_filename
 from services.pdf_session_store import (
     PDF_GENERATOR_FRONTEND_DIR,
     PDF_GENERATOR_OUTPUT_DIR,
-    PDF_GENERATOR_RUNTIME_DIR,
     PDF_GENERATOR_TEMP_DIR,
     PDF_GENERATOR_UPLOAD_DIR,
     PDF_LAYOUT_DEFAULTS,
     _create_pdf_session_from_rows,
     _load_pdf_backend_services,
     _normalize_pdf_layout_options,
-    _normalize_rows_for_pdf_session,
     _pdf_sessions,
     _read_binary_file_as_base64,
-    _restore_design_pdf_for_session,
     save_email_transfer_session,
 )
 from services.ai_provider_manager import ai_manager

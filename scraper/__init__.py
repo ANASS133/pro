@@ -9,7 +9,6 @@ from .working_email_extractor import WorkingEmailExtractor
 from .impressum_extractor import ImpressumExtractor
 from .email_pattern_guesser import EmailPatternGuesser
 from .fast_web_crawler import FastWebCrawler
-from .overpass_scraper import OverpassBusinessScraper
 from .hook_generator import DynamicHookGenerator
 from .tech_detector import TechDetector
 from .career_crawler import CareerPageCrawler
@@ -47,7 +46,6 @@ __all__ = [
     "ImpressumExtractor",
     "EmailPatternGuesser",
     "FastWebCrawler",
-    "OverpassBusinessScraper",
     "DynamicHookGenerator",
     "TechDetector",
     "CareerPageCrawler",

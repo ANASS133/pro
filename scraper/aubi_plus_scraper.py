@@ -50,7 +50,9 @@ class AubiPlusScraper:
         self,
         keyword: str = "",
         location: str = "",
-        max_jobs: int = 40,
+        max_jobs: Optional[int] = None,
+        progress_callback=None,
+        should_stop=None,
     ) -> List[Dict]:
         """
         Fetches apprenticeship positions from AUBI-plus with strict location filtering
@@ -102,8 +104,11 @@ class AubiPlusScraper:
             max_jobs,
         )
 
+        effective_limit: Optional[int] = int(max_jobs) if (max_jobs is not None and int(max_jobs) > 0) else None
         # 3. Initial Search (with aSuggest if location provided, or nationwide if empty)
-        initial_jobs = self._fetch_pages(clean_kw, clean_loc, max_jobs)
+        initial_jobs = self._fetch_pages(
+            clean_kw, clean_loc, effective_limit, progress_callback=progress_callback, should_stop=should_stop
+        )
 
         accepted_jobs: List[Dict] = []
         if is_nationwide:
@@ -124,7 +129,9 @@ class AubiPlusScraper:
                 clean_kw,
                 search_loc,
             )
-            fallback_raw = self._fetch_pages(clean_kw, "", max_jobs)
+            fallback_raw = self._fetch_pages(
+                clean_kw, "", effective_limit, progress_callback=progress_callback, should_stop=should_stop
+            )
             fallback_results_count = len(fallback_raw)
 
             for job in fallback_raw:
@@ -238,13 +245,27 @@ class AubiPlusScraper:
 
         return False
 
-    def _fetch_pages(self, query_kw: str, query_loc: str, max_jobs: int) -> List[Dict]:
+    def _fetch_pages(
+        self,
+        query_kw: str,
+        query_loc: str,
+        max_jobs: Optional[int],
+        progress_callback=None,
+        should_stop=None,
+    ) -> List[Dict]:
         """Internal paginated fetching loop for AUBI-plus."""
         jobs: List[Dict] = []
         seen_refs = set()
         page = 1
+        stop_reason = "exhausted"
+        stop_note = ""
 
-        while len(jobs) < max_jobs:
+        while max_jobs is None or len(jobs) < max_jobs:
+            if callable(should_stop) and should_stop():
+                stop_reason = "cancelled"
+                stop_note = f"Stopped early at page {page}."
+                break
+
             params = {
                 "mSuggest": query_kw,
                 "p": page,
@@ -254,9 +275,15 @@ class AubiPlusScraper:
 
             try:
                 logger.info("Fetching AUBI-plus page %s (kw='%s', loc='%s')", page, query_kw, query_loc)
-                resp = self.session.get(self.BASE_URL, params=params, timeout=12)
+                resp = self.session.get(self.BASE_URL, params=params, timeout=15)
                 resp.encoding = "utf-8"
+                if resp.status_code == 429:
+                    stop_reason = "rate_limited"
+                    stop_note = f"AUBI-plus rate limit (HTTP 429) at page {page}; results may be partial."
+                    break
                 if resp.status_code != 200:
+                    stop_reason = "source_limit" if page > 1 else "source_error"
+                    stop_note = f"AUBI-plus returned HTTP {resp.status_code} at page {page}."
                     logger.warning("AUBI-plus page %s returned status %s", page, resp.status_code)
                     break
 
@@ -267,6 +294,7 @@ class AubiPlusScraper:
                 )
 
                 if not cards:
+                    stop_reason = "exhausted"
                     logger.info("No more cards found on AUBI-plus page %s", page)
                     break
 
@@ -280,7 +308,9 @@ class AubiPlusScraper:
                     seen_refs.add(ref)
                     jobs.append(job)
                     new_jobs_count += 1
-                    if len(jobs) >= max_jobs:
+                    if max_jobs is not None and len(jobs) >= max_jobs:
+                        stop_reason = "custom_limit"
+                        stop_note = f"Stopped at custom limit ({max_jobs} vacancies)."
                         break
 
                 logger.info(
@@ -290,17 +320,35 @@ class AubiPlusScraper:
                     new_jobs_count,
                     len(jobs),
                 )
+                if callable(progress_callback):
+                    try:
+                        progress_callback({"page": page, "total_fetched": len(jobs), "page_jobs": new_jobs_count})
+                    except Exception:
+                        pass
+
+                if max_jobs is not None and len(jobs) >= max_jobs:
+                    break
 
                 if new_jobs_count == 0 or len(cards) < 5:
+                    stop_reason = "exhausted"
                     break
 
                 page += 1
                 time.sleep(0.3)
 
             except Exception as exc:
+                stop_reason = "source_error"
+                stop_note = f"AUBI-plus stopped at page {page}: {exc}"
                 logger.warning("Error fetching AUBI-plus page %s: %s", page, exc)
                 break
 
+        self.coverage_info = {
+            "stop_reason": stop_reason,
+            "note": stop_note,
+            "pages_fetched": page,
+            "total_fetched": len(jobs),
+            "custom_limit": max_jobs,
+        }
         return jobs
 
     def _parse_cards(self, cards: List[bs4.Tag], search_keyword: str = "") -> List[Dict]:

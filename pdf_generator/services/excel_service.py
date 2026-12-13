@@ -87,30 +87,3 @@ class ExcelService:
             name = str(name)
         name = name.strip().replace(' ', '')
         return name
-
-    def validate_excel_structure(self, filepath, required_columns=None):
-        df = self._read_dataframe(filepath).head(0)
-        actual_columns = list(df.columns)
-        if required_columns:
-            missing_columns = [col for col in required_columns if col not in actual_columns]
-            if missing_columns:
-                return False, f'Missing required columns: {missing_columns}'
-        return True, 'Excel structure is valid'
-
-    def get_column_preview(self, filepath, column_name, num_rows=5):
-        df = self._read_dataframe(filepath).head(num_rows)
-        if column_name in df.columns:
-            return df[column_name].tolist()
-        return []
-
-    def detect_column_types(self, filepath):
-        df = self._read_dataframe(filepath)
-        column_types = {}
-        for col in df.columns:
-            if pd.api.types.is_datetime64_any_dtype(df[col]):
-                column_types[col] = 'date'
-            elif pd.api.types.is_numeric_dtype(df[col]):
-                column_types[col] = 'number'
-            else:
-                column_types[col] = 'text'
-        return column_types

@@ -42,17 +42,22 @@ class AusbildungDeScraper:
         self,
         keyword: str,
         location: str = "",
-        max_jobs: int = 60,
+        max_jobs: Optional[int] = None,
         published_since_days: Optional[int] = None,
+        progress_callback=None,
+        should_stop=None,
     ) -> List[Dict]:
         """
         Fetches apprenticeship positions from ausbildung.de.
-        Supports pagination up to max_jobs.
+        Paginates automatically until no more results, rate limit, cancellation, or optional max_jobs.
         """
         all_jobs: List[Dict] = []
         seen_refs = set()
         page = 1
         size_per_page = 20
+        effective_limit: Optional[int] = int(max_jobs) if (max_jobs is not None and int(max_jobs) > 0) else None
+        stop_reason = "exhausted"
+        stop_note = ""
 
         search_keyword = str(keyword or "").strip()
         search_location = str(location or "").strip()
@@ -61,10 +66,15 @@ class AusbildungDeScraper:
             "Ausbildung.de fetch start: what='%s' where='%s' max_jobs=%s",
             search_keyword,
             search_location,
-            max_jobs,
+            effective_limit if effective_limit is not None else "unlimited",
         )
 
-        while len(all_jobs) < max_jobs:
+        while effective_limit is None or len(all_jobs) < effective_limit:
+            if callable(should_stop) and should_stop():
+                stop_reason = "cancelled"
+                stop_note = f"Stopped early at page {page}."
+                break
+
             # Ausbildung.de uses 'search' as the primary keyword search parameter
             query_parts = []
             if search_keyword:
@@ -80,19 +90,25 @@ class AusbildungDeScraper:
 
             try:
                 logger.info("Fetching ausbildung.de page %s with params %s", page, params)
-                resp = self.session.get(self.BASE_URL, params=params, timeout=15)
+                resp = self.session.get(self.BASE_URL, params=params, timeout=20)
                 resp.encoding = "utf-8"
+                if resp.status_code == 429:
+                    stop_reason = "rate_limited"
+                    stop_note = f"Ausbildung.de rate limit (HTTP 429) at page {page}; results may be partial."
+                    break
                 if resp.status_code != 200:
+                    stop_reason = "source_limit" if page > 1 else "source_error"
+                    stop_note = f"Ausbildung.de returned HTTP {resp.status_code} at page {page}."
                     logger.warning("Ausbildung.de page %s returned status %s", page, resp.status_code)
                     break
 
                 soup = bs4.BeautifulSoup(resp.text, "html.parser")
                 cards = soup.find_all("article", attrs={"data-testid": "jp-card"})
                 if not cards:
-                    # Fallback selector if class names change
                     cards = soup.find_all("article", class_=re.compile(r"cardWrapper|jobPosting", re.I))
 
                 if not cards:
+                    stop_reason = "exhausted"
                     logger.info("No more job cards found on page %s", page)
                     break
 
@@ -106,9 +122,10 @@ class AusbildungDeScraper:
                     seen_refs.add(ref)
                     all_jobs.append(job)
                     new_jobs_count += 1
-                    if len(all_jobs) >= max_jobs:
+                    if effective_limit is not None and len(all_jobs) >= effective_limit:
+                        stop_reason = "custom_limit"
+                        stop_note = f"Stopped at custom limit ({effective_limit} vacancies)."
                         break
-
 
                 logger.info(
                     "Page %s -> found %s cards, added %s new (total=%s)",
@@ -117,8 +134,17 @@ class AusbildungDeScraper:
                     new_jobs_count,
                     len(all_jobs),
                 )
+                if callable(progress_callback):
+                    try:
+                        progress_callback({"page": page, "total_fetched": len(all_jobs), "page_jobs": new_jobs_count})
+                    except Exception:
+                        pass
+
+                if effective_limit is not None and len(all_jobs) >= effective_limit:
+                    break
 
                 if len(cards) < size_per_page or new_jobs_count == 0:
+                    stop_reason = "exhausted"
                     logger.info("Reached end of ausbildung.de results")
                     break
 
@@ -126,10 +152,19 @@ class AusbildungDeScraper:
                 time.sleep(0.3)
 
             except Exception as exc:
+                stop_reason = "source_error"
+                stop_note = f"Ausbildung.de stopped at page {page}: {exc}"
                 logger.error("Error fetching ausbildung.de page %s: %s", page, exc)
                 break
 
         self.total_jobs_fetched = len(all_jobs)
+        self.coverage_info = {
+            "stop_reason": stop_reason,
+            "note": stop_note,
+            "pages_fetched": page,
+            "total_fetched": self.total_jobs_fetched,
+            "custom_limit": effective_limit,
+        }
         logger.info("Ausbildung.de fetch completed. Total jobs: %s", self.total_jobs_fetched)
         return all_jobs
 

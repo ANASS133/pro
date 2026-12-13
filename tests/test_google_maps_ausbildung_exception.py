@@ -41,6 +41,21 @@ class TestGoogleMapsAusbildungException(unittest.TestCase):
 
     def setUp(self):
         self.verifier = GoogleMapsAusbildungVerifier(timeout=5)
+        # These are unit tests for the generic browser fallback. Source-specific
+        # adapters and real browser startup are tested separately.
+        browser = patch.object(WorkingEmailExtractor, "setup_driver", autospec=True,
+                               side_effect=lambda extractor, *args, **kwargs: setattr(extractor, "driver", MagicMock()))
+        browser.start()
+        self.addCleanup(browser.stop)
+        enrichment = patch.object(WorkingEmailExtractor, "_enrich_missing_email_from_employer", autospec=True,
+                                  side_effect=lambda extractor, row, *args, **kwargs: row)
+        enrichment.start()
+        self.addCleanup(enrichment.stop)
+        for method, value in (("extract_via_fast_http", None),
+                              ("recycle_driver_if_needed", None), ("accept_cookies", None)):
+            mocked = patch.object(WorkingEmailExtractor, method, return_value=value)
+            mocked.start()
+            self.addCleanup(mocked.stop)
 
     def test_gmaps_missing_website_retained_as_unconfirmed(self):
         """A Google Maps company without a website is retained as unconfirmed employer."""
@@ -142,7 +157,7 @@ class TestGoogleMapsAusbildungException(unittest.TestCase):
 
         with patch.object(self.verifier, "_fetch_page", return_value=sample_html):
             with patch.object(self.verifier.form_discovery, "discover_application_form", return_value=mock_discovery):
-                res = self.verifier.verify_business(biz, profession_keyword="Koch")
+                res = self.verifier.verify_business(biz, profession_keyword="Koch", deep_form_discovery=True)
                 self.assertTrue(res.get("is_verified_vacancy"))
                 self.assertTrue(res.get("has_form"))
                 self.assertEqual(res.get("form_link"), "https://jobs.personio.de/apply/12345")
@@ -179,8 +194,8 @@ class TestGoogleMapsAusbildungException(unittest.TestCase):
             "company": "Hotel Central",
             "location": "48683 Ahaus",
             "city": "Ahaus",
-            "source": "Arbeitsagentur",
-            "url": "https://www.arbeitsagentur.de/job/12345",
+            "source": "ihk.de",
+            "url": "https://www.ihk.de/job/12345",
         }
 
         with patch.object(extractor, "open_job"):
@@ -204,8 +219,8 @@ class TestGoogleMapsAusbildungException(unittest.TestCase):
             "company": "Residenz Hotel",
             "location": "48683 Ahaus",
             "city": "Ahaus",
-            "source": "Ausbildung.de",
-            "url": "https://www.ausbildung.de/berufe/koch/stellen/123",
+            "source": "ihk.de",
+            "url": "https://www.ihk.de/stellen/koch/123",
         }
         mock_discovery = FormDiscoveryResult(
             status="verified_form",

@@ -12,7 +12,6 @@ Persistently stores discovery state on disk:
 
 import json
 import logging
-import os
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -43,8 +42,10 @@ class GeographicCheckpointManager:
         categories: List[str],
         regions: List[Dict[str, Any]],
         resolved_osm_tags: Optional[List[str]] = None,
+        search_queries: Optional[List[str]] = None,
         scope: str = "nationwide",
         location: str = "",
+        engine: str = "gosom/google-maps-scraper",
     ) -> Dict[str, Any]:
         """Initializes and persists a new geographic discovery checkpoint."""
         now_str = datetime.now().isoformat()
@@ -52,11 +53,13 @@ class GeographicCheckpointManager:
 
         checkpoint_data: Dict[str, Any] = {
             "search_id": search_id,
+            "engine": engine,
             "created_at": now_str,
             "updated_at": now_str,
             "profession": profession,
             "categories": list(categories),
-            "resolved_osm_tags": list(resolved_osm_tags or []),
+            "search_queries": list(search_queries or categories or []),
+            "completed_queries": [],
             "scope": scope,
             "location": location,
             "total_regions": len(region_ids),
@@ -77,6 +80,8 @@ class GeographicCheckpointManager:
                 "municipalities_count": 0,
             },
         }
+        if resolved_osm_tags:
+            checkpoint_data["legacy_tags"] = list(resolved_osm_tags)
 
         with self.lock:
             self._memory_cache[search_id] = checkpoint_data
@@ -98,6 +103,7 @@ class GeographicCheckpointManager:
         discovered_batch: Optional[List[Dict[str, Any]]] = None,
         error_msg: Optional[str] = None,
         next_region_id: Optional[str] = None,
+        completed_queries: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Updates region status, ingests newly discovered businesses, and updates checkpoint."""
         with self.lock:
@@ -107,6 +113,14 @@ class GeographicCheckpointManager:
 
             now_str = datetime.now().isoformat()
             cp["updated_at"] = now_str
+
+            if completed_queries:
+                existing_done = set(cp.get("completed_queries") or [])
+                for q in completed_queries:
+                    clean_q = str(q or "").strip()
+                    if clean_q and clean_q not in existing_done:
+                        existing_done.add(clean_q)
+                cp["completed_queries"] = sorted(existing_done)
 
             # Update region lists
             if region_id in cp["pending_regions"]:

@@ -29,10 +29,9 @@ def test_unified_dashboard_renders_for_all_three_modes():
         assert page.select_one('#previous_tasks_list_1') is not None
 
         # 2. Source dropdown must contain all three modes
-        options = {opt['value']: opt.text.strip() for opt in page.select('#search_source_1 option')}
-        assert "all" in options
-        assert "job_portals" in options
-        assert "google_maps" in options
+        presets = {button['data-source-preset'] for button in page.select('[data-source-preset]')}
+        assert {"all", "job_portals", "google_maps", "linkedin", "none"} == presets
+        assert page.select_one('#source-selector') is not None
 
         # 3. Legacy standalone elements MUST NOT exist anywhere
         assert page.select_one('#search-maps-workspace') is None

@@ -13,11 +13,10 @@ Architecture:
 5. RefinementEngine: Provides quick contextual adjustments (concise, formal, natural, improve).
 """
 
-import json
 import logging
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from services.ai_provider_manager import ai_manager
 

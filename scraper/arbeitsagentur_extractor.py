@@ -17,18 +17,12 @@ import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
-from .application_form_discovery import (
-    APPLICATION_BUTTON_KEYWORDS,
-    KNOWN_ATS_DOMAINS,
-    ApplicationFormDiscovery,
-    classify_application_method,
-    normalize_job_opportunity_row,
-)
+from .application_form_discovery import ApplicationFormDiscovery, classify_application_method, normalize_job_opportunity_row
 from .impressum_extractor import ImpressumExtractor
 
 logger = logging.getLogger(__name__)
@@ -77,8 +71,31 @@ PORTAL_EXCLUDED_EMAILS = {
     "impressum@arbeitsagentur.de",
 }
 
+class _PersistentEmployerEmailCacheProxy:
+    """Dict-like facade backed by PersistentExtractionCache (namespace='employer_website')."""
+
+    NAMESPACE = "employer_website"
+
+    def _backing(self):
+        from services.extraction_cache import get_persistent_extraction_cache
+        return get_persistent_extraction_cache()
+
+    def get(self, key: str, default=None):
+        val = self._backing().get(self.NAMESPACE, key)
+        return val if val is not None else default
+
+    def __setitem__(self, key: str, value: Dict[str, Any]) -> None:
+        if not key or not isinstance(value, dict):
+            return
+        is_pos = bool(value.get("email") or value.get("employer_website") or value.get("direct_application_url"))
+        self._backing().put(self.NAMESPACE, key, value, is_positive=is_pos)
+
+    def clear(self) -> None:
+        self._backing().clear(self.NAMESPACE)
+
+
 _EMPLOYER_EMAIL_CACHE_LOCK = threading.RLock()
-_EMPLOYER_EMAIL_CACHE: Dict[str, Dict[str, Any]] = {}
+_EMPLOYER_EMAIL_CACHE = _PersistentEmployerEmailCacheProxy()
 _EMPLOYER_EMAIL_INFLIGHT: Dict[str, threading.Event] = {}
 
 _GENERIC_BRAND_TOKENS = {
@@ -277,7 +294,13 @@ class ArbeitsagenturDetailExtractor:
     """
 
     def __init__(self, session: Optional[requests.Session] = None):
-        self.session = session or requests.Session()
+        if session is None:
+            from services.extraction_runtime import build_pooled_http_session
+            self.session = build_pooled_http_session(pool_size=16)
+        else:
+            self.session = session
+            if hasattr(self.session, "verify"):
+                self.session.verify = True
         if "User-Agent" not in self.session.headers:
             self.session.headers.update(
                 {
@@ -980,33 +1003,69 @@ class ArbeitsagenturDetailExtractor:
 
         result["employer_website"] = target_website
 
-        # 0. Follow generic employer website to locate job-specific application page or email (Part 1.5)
-        try:
-            crawl_res = follow_generic_employer_website(
-                start_url=target_website,
-                company=company,
-                job_title=job_title,
-                session=self.session,
-                max_requests=4,
-            )
-            if crawl_res.get("discovered_email"):
-                result["email"] = crawl_res["discovered_email"]
-                result["email_type"] = "recruitment"
-                result["logs"].append(f"Discovered recruitment email on employer career page: {result['email']}")
-            if crawl_res.get("resolved_application_url"):
-                result["direct_application_url"] = crawl_res["resolved_application_url"]
-                result["application_url_type"] = crawl_res.get("resolved_url_type") or "job_specific_application_page"
-                result["has_form"] = bool(crawl_res.get("resolved_has_form"))
-                result["application_method"] = "form" if result["has_form"] else "external_link"
-                result["logs"].append(f"Resolved job-specific application page on employer website: {result['direct_application_url']}")
-            if crawl_res.get("manual_review_required") and not result.get("email") and not result.get("direct_application_url"):
-                result["manual_review_required"] = True
-                result["manual_review_reason"] = crawl_res.get("diagnostic_reason") or "Employer career portal requires manual verification"
-        except Exception as crawl_err:
-            logger.debug("Employer career crawl error for %s: %s", target_website, crawl_err)
+        from services.extraction_runtime import EmployerRequestBudget
+        budget = EmployerRequestBudget(max_requests=5, max_seconds=8.0)
 
-        # 1. Discover application form via ApplicationFormDiscovery if not already resolved
-        if not result["direct_application_url"]:
+        # Fetch homepage once via budget + PageFetchCache so crawl, form discovery, and Impressum reuse the exact HTML
+        home_page = budget.fetch(self.session, target_website, timeout=4.0)
+        initial_html = home_page.html if (home_page and home_page.status_code == 200 and not home_page.restricted) else ""
+        if home_page and home_page.final_url and not is_non_employer_domain(home_page.final_url):
+            target_website = home_page.final_url
+            result["employer_website"] = target_website
+
+        # 0. Follow generic employer website to locate job-specific application page or email (reusing initial_html)
+        if not (home_page and home_page.restricted):
+            try:
+                crawl_res = follow_generic_employer_website(
+                    start_url=target_website,
+                    company=company,
+                    job_title=job_title,
+                    session=self.session,
+                    initial_html=initial_html,
+                    max_requests=min(3, max(1, budget.remaining_requests)),
+                )
+                if crawl_res.get("discovered_email"):
+                    result["email"] = crawl_res["discovered_email"]
+                    result["email_type"] = "recruitment"
+                    result["email_source_url"] = crawl_res.get("resolved_application_url") or target_website
+                    result["email_source_section"] = "employer_website_career"
+                    result["logs"].append(f"Discovered recruitment email on employer career page: {result['email']}")
+                if crawl_res.get("resolved_application_url"):
+                    result["direct_application_url"] = crawl_res["resolved_application_url"]
+                    result["application_url_type"] = crawl_res.get("resolved_url_type") or "job_specific_application_page"
+                    result["has_form"] = bool(crawl_res.get("resolved_has_form"))
+                    result["application_method"] = "form" if result["has_form"] else "external_link"
+                    result["logs"].append(f"Resolved job-specific application page on employer website: {result['direct_application_url']}")
+                if crawl_res.get("manual_review_required") and not result.get("email") and not result.get("direct_application_url"):
+                    result["manual_review_required"] = True
+                    result["manual_review_reason"] = crawl_res.get("diagnostic_reason") or "Employer career portal requires manual verification"
+            except Exception as crawl_err:
+                logger.debug("Employer career crawl error for %s: %s", target_website, crawl_err)
+
+        # 1. Discover application form reusing already-fetched HTML first (avoiding redundant HTTP fetch)
+        if not result["direct_application_url"] and initial_html:
+            try:
+                is_f, _, _ = ApplicationFormDiscovery.verify_form_page(initial_html, target_website)
+                if is_f:
+                    result["has_form"] = True
+                    result["direct_application_url"] = target_website
+                    url_type, _ = detect_ats_or_url_type(target_website)
+                    result["application_url_type"] = url_type
+                    result["application_method"] = "form"
+                else:
+                    for cand_link in ApplicationFormDiscovery.extract_application_links_from_html(initial_html, target_website):
+                        u_type, is_form_link = detect_ats_or_url_type(cand_link)
+                        if is_form_link or ApplicationFormDiscovery.is_known_ats_url(cand_link):
+                            result["has_form"] = True
+                            result["direct_application_url"] = cand_link
+                            result["application_url_type"] = u_type
+                            result["application_method"] = "form"
+                            result["logs"].append(f"Discovered external application form (HTML reuse): {cand_link}")
+                            break
+            except Exception as form_err:
+                logger.debug("Form reuse parse error for %s: %s", target_website, form_err)
+
+        if not result["direct_application_url"] and driver is not None:
             dummy_job = {
                 "company": company,
                 "url": target_website,
@@ -1021,11 +1080,12 @@ class ArbeitsagenturDetailExtractor:
                 result["application_method"] = "form"
                 result["logs"].append(f"Discovered external application form: {result['direct_application_url']}")
 
-        # 2. Extract legal notice (Impressum) as non-recruitment contact fallback
-        if not result["email"]:
+        # 2. Extract legal notice (Impressum) reusing already-fetched homepage_html
+        if not result["email"] and not (home_page and home_page.restricted):
             try:
-                impressum_info = self.impressum_extractor.extract_from_website(target_website)
+                impressum_info = self.impressum_extractor.extract_from_website(target_website, homepage_html=initial_html)
                 if impressum_info:
+                    imp_page = str(impressum_info.get("source_url") or target_website)
                     if impressum_info.get("emails"):
                         for imp_email in impressum_info["emails"]:
                             ok_imp, _ = is_email_compatible_with_employer(imp_email, company, employer_website=target_website)
@@ -1033,6 +1093,8 @@ class ArbeitsagenturDetailExtractor:
                                 # Explicit rule: Do not classify Impressum email as recruitment email
                                 result["email"] = imp_email.lower()
                                 result["email_type"] = "impressum"
+                                result["email_source_url"] = imp_page
+                                result["email_source_section"] = "employer_website_impressum"
                                 result["logs"].append(f"Impressum email extracted: {result['email']} (email_type=impressum)")
                                 break
                     if not result["phone"] and impressum_info.get("phone"):
@@ -1054,11 +1116,11 @@ class ArbeitsagenturDetailExtractor:
         existing_website: str = "",
         direct_url: str = "",
         job_title: str = "",
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """
-        Cached, fast HTTP + Impressum/Kontakt email discovery for an employer.
-        Probes candidate employer URLs (bounded 4.0s per request), decodes obfuscated emails,
-        validates employer compatibility, and caches both positive and negative outcomes.
+        Persistent, single-flight, budget-bounded HTTP + Impressum/Kontakt/Form discovery for an employer.
+        Reuses fetched HTML across website discovery, contact extraction, and form discovery.
         """
         from services.employer_cache import (
             extract_registrable_domain,
@@ -1068,6 +1130,7 @@ class ArbeitsagenturDetailExtractor:
         )
         from services.contamination_detector import is_email_compatible_with_employer
         from services.application_url_validator import extract_all_emails_including_obfuscated
+        from services.extraction_runtime import EmployerRequestBudget, get_employer_singleflight
 
         norm_comp = normalize_company_identity(company)
         dom_key = ""
@@ -1081,36 +1144,32 @@ class ArbeitsagenturDetailExtractor:
         if not cache_key:
             return {"email": "", "email_type": "", "employer_website": "", "phone": "", "contact_person": ""}
 
-        with _EMPLOYER_EMAIL_CACHE_LOCK:
-            cached = _EMPLOYER_EMAIL_CACHE.get(cache_key)
-            if cached is not None:
-                return dict(cached)
-            inflight_ev = _EMPLOYER_EMAIL_INFLIGHT.get(cache_key)
-            if inflight_ev is None:
-                inflight_ev = threading.Event()
-                _EMPLOYER_EMAIL_INFLIGHT[cache_key] = inflight_ev
-                is_leader = True
-            else:
-                is_leader = False
+        cached = _EMPLOYER_EMAIL_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
 
-        if not is_leader:
-            inflight_ev.wait(timeout=10.0)
-            with _EMPLOYER_EMAIL_CACHE_LOCK:
-                cached_after = _EMPLOYER_EMAIL_CACHE.get(cache_key)
-                if cached_after is not None:
-                    return dict(cached_after)
+        def _do_discover() -> Dict[str, Any]:
+            # Re-check cache in case another leader populated it right before we entered
+            cached_again = _EMPLOYER_EMAIL_CACHE.get(cache_key)
+            if cached_again is not None:
+                return dict(cached_again)
 
-        res: Dict[str, Any] = {
-            "email": "",
-            "email_type": "",
-            "employer_website": "",
-            "phone": "",
-            "contact_person": "",
-        }
+            res: Dict[str, Any] = {
+                "email": "",
+                "email_type": "",
+                "employer_website": "",
+                "phone": "",
+                "contact_person": "",
+                "direct_application_url": "",
+                "has_form": False,
+                "email_source_url": "",
+                "email_source_section": "",
+            }
 
-        try:
             if not is_valid_company_name(company) and not dom_key:
                 return res
+
+            budget = EmployerRequestBudget(cancel_event=cancel_event)
 
             norm_existing = self._normalize_external_url(existing_website)
             if norm_existing and is_non_employer_domain(norm_existing):
@@ -1123,93 +1182,74 @@ class ArbeitsagenturDetailExtractor:
                 direct_url=norm_direct,
             )
 
+            from services.contact_quality import website_identity
+
+            supplied_roots = {
+                f"{urlparse(u).scheme}://{urlparse(u).netloc}".lower()
+                for u in (norm_existing, norm_direct) if u
+            }
             reachable_url = ""
             home_html = ""
-            for cand_url in candidates:
-                try:
-                    resp = self.session.get(cand_url, timeout=4.0, allow_redirects=True)
-                    status = getattr(resp, "status_code", None)
-                    body = getattr(resp, "text", None)
-                    final_u = getattr(resp, "url", None) or cand_url
-                    if isinstance(status, int) and status == 200 and isinstance(body, str) and len(body) > 200:
-                        if not is_non_employer_domain(final_u):
-                            reachable_url = final_u
-                            home_html = body
-                            break
-                except Exception:
-                    continue
+            for cand_url in candidates[:4]:
+                if not budget.can_request(cand_url):
+                    break
+                page = budget.fetch(self.session, cand_url, timeout=3.5)
+                if page and page.status_code == 200 and not page.restricted and len(page.html) > 200:
+                    final_u = page.final_url or cand_url
+                    if not is_non_employer_domain(final_u):
+                        if cand_url.lower().rstrip("/") not in supplied_roots:
+                            identity_ok, identity_why = website_identity(final_u, company)
+                            if not identity_ok:
+                                logger.debug("Skipping guessed website %s for %s: %s", final_u, company, identity_why)
+                                continue
+                        reachable_url = final_u
+                        home_html = page.html
+                        break
 
-            # DuckDuckGo lightweight fallback if direct guesses didn't resolve
-            if not reachable_url and is_valid_company_name(company):
-                try:
-                    q_str = f"{company} {location} Impressum".strip()
-                    ddg_resp = self.session.get(
-                        "https://html.duckduckgo.com/html/",
-                        params={"q": q_str},
-                        timeout=4.5,
-                    )
-                    ddg_status = getattr(ddg_resp, "status_code", None)
-                    ddg_body = getattr(ddg_resp, "text", None)
-                    if isinstance(ddg_status, int) and ddg_status == 200 and isinstance(ddg_body, str) and len(ddg_body) > 200:
-                        ddg_soup = BeautifulSoup(ddg_body, "html.parser")
-                        ddg_urls: List[str] = []
-                        for a_tag in ddg_soup.find_all("a", class_=re.compile(r"result__a|result__url"), href=True):
-                            raw_href = a_tag.get("href", "").strip()
-                            if "uddg=" in raw_href:
-                                parsed_q = urllib.parse.parse_qs(urlparse(raw_href).query)
-                                if parsed_q.get("uddg"):
-                                    raw_href = parsed_q["uddg"][0]
-                            if not raw_href.startswith(("http://", "https://")):
-                                continue
-                            u_low = raw_href.lower()
-                            if any(skip in u_low for skip in _DDG_SKIP_DOMAINS) or is_non_employer_domain(raw_href):
-                                continue
-                            if raw_href not in ddg_urls:
-                                ddg_urls.append(raw_href)
-                        for ddg_u in ddg_urls[:2]:
-                            try:
-                                r2 = self.session.get(ddg_u, timeout=4.0, allow_redirects=True)
-                                st2 = getattr(r2, "status_code", None)
-                                b2 = getattr(r2, "text", None)
-                                fu2 = getattr(r2, "url", None) or ddg_u
-                                if isinstance(st2, int) and st2 == 200 and isinstance(b2, str) and len(b2) > 200:
-                                    if not is_non_employer_domain(fu2):
-                                        reachable_url = fu2
-                                        home_html = b2
-                                        break
-                            except Exception:
-                                continue
-                except Exception:
-                    pass
+            # DuckDuckGo lightweight fallback if direct guesses didn't resolve and budget permits
+            if not reachable_url and is_valid_company_name(company) and budget.remaining_requests >= 2 and budget.remaining_seconds >= 2.0:
+                q_str = f"{company} {location} Impressum".strip()
+                ddg_page = budget.fetch(
+                    self.session,
+                    "https://html.duckduckgo.com/html/",
+                    params={"q": q_str},
+                    timeout=4.0,
+                    use_cache=False,
+                )
+                if ddg_page and ddg_page.status_code == 200 and not ddg_page.restricted and len(ddg_page.html) > 200:
+                    ddg_soup = BeautifulSoup(ddg_page.html, "html.parser")
+                    ddg_urls: List[str] = []
+                    for a_tag in ddg_soup.find_all("a", class_=re.compile(r"result__a|result__url"), href=True):
+                        raw_href = a_tag.get("href", "").strip()
+                        if "uddg=" in raw_href:
+                            parsed_q = parse_qs(urlparse(raw_href).query)
+                            if parsed_q.get("uddg"):
+                                raw_href = parsed_q["uddg"][0]
+                        if not raw_href.startswith(("http://", "https://")):
+                            continue
+                        u_low = raw_href.lower()
+                        if any(skip in u_low for skip in _DDG_SKIP_DOMAINS) or is_non_employer_domain(raw_href):
+                            continue
+                        if raw_href not in ddg_urls:
+                            ddg_urls.append(raw_href)
+                    for ddg_u in ddg_urls[:2]:
+                        if not budget.can_request(ddg_u):
+                            break
+                        p2 = budget.fetch(self.session, ddg_u, timeout=3.5)
+                        if p2 and p2.status_code == 200 and not p2.restricted and len(p2.html) > 200:
+                            fu2 = p2.final_url or ddg_u
+                            if not is_non_employer_domain(fu2) and website_identity(fu2, company)[0]:
+                                reachable_url = fu2
+                                home_html = p2.html
+                                break
 
             if reachable_url and home_html:
                 res["employer_website"] = reachable_url
                 site_dom = extract_registrable_domain(reachable_url)
                 collected: List[Tuple[int, str, str]] = []
+                email_pages: Dict[str, str] = {}
 
-                try:
-                    imp_info = self.impressum_extractor.extract_from_website(reachable_url, homepage_html=home_html)
-                    if imp_info:
-                        if imp_info.get("phone"):
-                            res["phone"] = normalize_phone_number(imp_info["phone"])
-                        if imp_info.get("geschaeftsfuehrer"):
-                            from services.data_validator import sanitize_contact_person
-                            gf = imp_info["geschaeftsfuehrer"]
-                            raw_gf = str(gf[0] if isinstance(gf, list) else gf)
-                            ok_cp, clean_cp, _ = sanitize_contact_person(raw_gf)
-                            if ok_cp:
-                                res["contact_person"] = clean_cp
-                        for imp_e in imp_info.get("emails") or []:
-                            ok_e, _ = is_email_compatible_with_employer(imp_e, company, employer_website=reachable_url)
-                            if ok_e:
-                                e_low = imp_e.lower().strip()
-                                dom_match = 0 if (site_dom and e_low.endswith("@" + site_dom)) else 2
-                                local_e = e_low.split("@")[0]
-                                rec_tier = 0 if ("widerruf" not in local_e and any(p in local_e for p in _RECRUITMENT_EMAIL_PREFIXES)) else 1
-                                collected.append((dom_match * 10 + rec_tier, e_low, "impressum"))
-                except Exception as imp_err:
-                    logger.debug("Employer impressum discovery failed for %s: %s", reachable_url, imp_err)
-
+                # 1. Reuse home_html for homepage email extraction (0 extra HTTP requests)
                 try:
                     for h_e in extract_all_emails_including_obfuscated(home_html):
                         e_low = h_e.lower().strip()
@@ -1221,27 +1261,71 @@ class ArbeitsagenturDetailExtractor:
                             local_e = e_low.split("@")[0]
                             rec_tier = 0 if ("widerruf" not in local_e and any(p in local_e for p in _RECRUITMENT_EMAIL_PREFIXES)) else 1
                             collected.append((dom_match * 10 + rec_tier, e_low, "homepage"))
+                            email_pages.setdefault(e_low, reachable_url)
                 except Exception:
                     pass
+
+                # 2. Reuse home_html for application form / ATS link discovery (0 extra HTTP requests)
+                try:
+                    for cand_link in ApplicationFormDiscovery.extract_application_links_from_html(home_html, reachable_url):
+                        _, is_f = detect_ats_or_url_type(cand_link)
+                        if is_f or ApplicationFormDiscovery.is_known_ats_url(cand_link):
+                            res["direct_application_url"] = cand_link
+                            res["has_form"] = True
+                            break
+                except Exception:
+                    pass
+
+                # 3. Impressum extraction (reuses home_html; only fetches Impressum subpage if budget allows & no recruitment email yet)
+                has_best_recruitment = any(tier % 10 == 0 for tier, _, _ in collected)
+                if not has_best_recruitment and budget.can_request(reachable_url):
+                    try:
+                        imp_info = self.impressum_extractor.extract_from_website(reachable_url, homepage_html=home_html)
+                        imp_page = str((imp_info or {}).get("source_url") or reachable_url)
+                        if imp_info:
+                            if imp_info.get("phone"):
+                                res["phone"] = normalize_phone_number(imp_info["phone"])
+                            if imp_info.get("geschaeftsfuehrer"):
+                                from services.data_validator import sanitize_contact_person
+                                gf = imp_info["geschaeftsfuehrer"]
+                                raw_gf = str(gf[0] if isinstance(gf, list) else gf)
+                                ok_cp, clean_cp, _ = sanitize_contact_person(raw_gf)
+                                if ok_cp:
+                                    res["contact_person"] = clean_cp
+                                    res["contact_person_source_url"] = imp_page
+                            for imp_e in imp_info.get("emails") or []:
+                                ok_e, _ = is_email_compatible_with_employer(imp_e, company, employer_website=reachable_url)
+                                if ok_e:
+                                    e_low = imp_e.lower().strip()
+                                    dom_match = 0 if (site_dom and e_low.endswith("@" + site_dom)) else 2
+                                    local_e = e_low.split("@")[0]
+                                    rec_tier = 0 if ("widerruf" not in local_e and any(p in local_e for p in _RECRUITMENT_EMAIL_PREFIXES)) else 1
+                                    collected.append((dom_match * 10 + rec_tier, e_low, "impressum"))
+                                    email_pages.setdefault(e_low, imp_page)
+                    except Exception as imp_err:
+                        logger.debug("Employer impressum discovery failed for %s: %s", reachable_url, imp_err)
 
                 if collected:
                     collected.sort(key=lambda t: t[0])
                     _, best_email, best_hint = collected[0]
                     res["email"] = best_email
                     res["email_type"] = _classify_email_type(best_email, source_hint=best_hint)
+                    res["email_source_url"] = email_pages.get(best_email, reachable_url)
+                    res["email_source_section"] = (
+                        "employer_website_impressum" if best_hint == "impressum" else "employer_website_homepage"
+                    )
 
-            with _EMPLOYER_EMAIL_CACHE_LOCK:
-                if len(_EMPLOYER_EMAIL_CACHE) >= 2000:
-                    _EMPLOYER_EMAIL_CACHE.clear()
+            if not budget.is_cancelled():
                 _EMPLOYER_EMAIL_CACHE[cache_key] = dict(res)
-
             return res
-        finally:
-            if is_leader:
-                with _EMPLOYER_EMAIL_CACHE_LOCK:
-                    ev = _EMPLOYER_EMAIL_INFLIGHT.pop(cache_key, None)
-                    if ev is not None:
-                        ev.set()
+
+        result, _ = get_employer_singleflight().do(
+            f"employer_discover:{cache_key}",
+            _do_discover,
+            wait_timeout=12.0,
+            cancel_event=cancel_event,
+        )
+        return dict(result) if isinstance(result, dict) else {"email": "", "email_type": "", "employer_website": "", "phone": "", "contact_person": ""}
 
     # -------------------------------------------------------------------------
     # Main Orchestrator: Multi-Stage Extraction
@@ -1255,6 +1339,7 @@ class ArbeitsagenturDetailExtractor:
         on_stage_change=None,
         manual_captcha_handler=None,
         driver_provider=None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """
         Executes the 4-stage smart extraction workflow for an Arbeitsagentur vacancy.
@@ -1283,17 +1368,58 @@ class ArbeitsagenturDetailExtractor:
         parsed_details: Dict[str, Any] = {}
 
         # ---------------------------------------------------------------------
-        # Stage 1 & 2: Fast HTTP Fetch & HTML / SSR Parsing
+        # Stage 1 & 2: Fast HTTP Fetch & HTML / SSR Parsing (with HTML Reuse)
         # ---------------------------------------------------------------------
-        if source_url and "arbeitsagentur.de" in source_url:
+        # Preserve any vacancy-specific email or direct application URL already present on the record
+        existing_email = str(enriched.get("email") or "").strip()
+        existing_direct = str(enriched.get("direct_application_url") or "").strip()
+        existing_has_form = bool(enriched.get("has_form"))
+        if existing_email and "@" in existing_email:
+            parsed_details["email"] = existing_email
+            parsed_details["email_source_url"] = str(enriched.get("email_source_url") or source_url)
+            parsed_details["email_source_section"] = str(enriched.get("email_source_section") or "vacancy")
+        if existing_direct:
+            parsed_details["direct_application_url"] = existing_direct
+        if existing_has_form:
+            parsed_details["has_form"] = True
+
+        # Only fetch the Arbeitsagentur HTML page if we don't already have both a vacancy email and direct URL
+        if source_url and "arbeitsagentur.de" in source_url and not (existing_email and "@" in existing_email and existing_direct):
             try:
                 t0 = time.time()
                 from .rate_limiter import safe_http_get
-                resp = safe_http_get(self.session, source_url, timeout=12)
+                from services.extraction_runtime import CachedPage, get_extraction_telemetry, get_page_fetch_cache
+                page_cache = get_page_fetch_cache()
+                cached_page = page_cache.get(source_url)
+                html_body = ""
+                if cached_page is not None and cached_page.status_code == 200 and cached_page.html:
+                    get_extraction_telemetry().inc("html_cache_hits")
+                    html_body = cached_page.html
+                else:
+                    get_extraction_telemetry().inc("http_requests")
+                    resp = safe_http_get(self.session, source_url, timeout=8)
+                    if resp is not None and getattr(resp, "status_code", 0) == 200 and getattr(resp, "text", ""):
+                        html_body = resp.text
+                        page_cache.put(
+                            CachedPage(
+                                url=source_url,
+                                final_url=getattr(resp, "url", None) or source_url,
+                                status_code=200,
+                                html=html_body,
+                            )
+                        )
                 elapsed = time.time() - t0
-                if resp is not None and resp.status_code == 200 and resp.text:
-                    parsed_details = self.parse_application_section(resp.text, source_url=source_url)
-                    logs.extend(parsed_details.get("logs", []))
+                if html_body:
+                    http_parsed = self.parse_application_section(html_body, source_url=source_url)
+                    for k, v in http_parsed.items():
+                        if k == "logs":
+                            continue
+                        if v and not parsed_details.get(k):
+                            parsed_details[k] = v
+                    if http_parsed.get("email") and not (existing_email and "@" in existing_email):
+                        parsed_details["email_source_url"] = source_url
+                        parsed_details["email_source_section"] = "arbeitsagentur_kontaktdaten"
+                    logs.extend(http_parsed.get("logs", []))
                     logs.append(f"Stage 2 HTML parsed in {elapsed:.2f}s")
             except Exception as http_err:
                 logger.debug("Fast HTTP fetch failed for %s: %s", source_url, http_err)
@@ -1363,49 +1489,93 @@ class ArbeitsagenturDetailExtractor:
                 logger.debug("External partner page inspection skipped for %s: %s", ext_partner_url, ext_err)
 
         # ---------------------------------------------------------------------
-        # Stage 3: Browser Fallback (Selenium)
+        # Stage 2c: Lightweight Single-Flight HTTP Employer Discovery BEFORE Selenium
+        # Minimizes Selenium usage by resolving employer website/Impressum/ATS over HTTP first
+        # while preserving all vacancy-specific URLs and contacts.
         # ---------------------------------------------------------------------
-        if not (has_email or has_form or has_ext_link) and driver is None and callable(driver_provider):
+        if not has_email and company and not (cancel_event is not None and cancel_event.is_set()):
             try:
-                driver = driver_provider()
-            except Exception as drv_err:
-                logger.debug("driver_provider error in Arbeitsagentur Stage 3: %s", drv_err)
-
-        if not (has_email or has_form or has_ext_link) and driver is not None:
-            if on_stage_change:
-                on_stage_change("Selenium Fallback")
-            logs.append("Stage 2 missing direct application channels, falling back to Stage 3 (Selenium)")
-            sel_details = self.extract_with_selenium(
-                driver,
-                source_url,
-                solver=captcha_solver,
-                manual_captcha_handler=manual_captcha_handler,
-            )
-            logs.extend(sel_details.get("logs", []))
-
-            # Merge Selenium results over Stage 2
-            for key, val in sel_details.items():
-                if val and not parsed_details.get(key):
-                    parsed_details[key] = val
-
-            has_email = bool(parsed_details.get("email") and "@" in parsed_details.get("email"))
-            has_form = bool(parsed_details.get("has_form"))
-            has_ext_link = bool(parsed_details.get("direct_application_url"))
-
-            if parsed_details.get("manual_review_required"):
-                if on_stage_change:
-                    on_stage_change("Manual Review")
-                enriched.update(parsed_details)
-                enriched["extraction_status"] = "manual_required"
-                enriched["manual_review_required"] = True
-                enriched["manual_review_reason"] = parsed_details.get("manual_review_reason") or "Human verification required"
-                enriched["extraction_logs"] = logs
-                return enriched
+                emp_email_res = self.discover_employer_email(
+                    company=company,
+                    location=location,
+                    existing_website=parsed_details.get("employer_website") or enriched.get("employer_website") or enriched.get("website") or "",
+                    direct_url=parsed_details.get("direct_application_url") or "",
+                    job_title=str(enriched.get("title") or parsed_details.get("ssr_title") or ""),
+                    cancel_event=cancel_event,
+                )
+                if emp_email_res.get("email") and "@" in emp_email_res["email"]:
+                    parsed_details["email"] = emp_email_res["email"]
+                    parsed_details["email_type"] = emp_email_res.get("email_type") or "impressum"
+                    parsed_details["email_source_url"] = emp_email_res.get("email_source_url") or emp_email_res.get("employer_website") or ""
+                    parsed_details["email_source_section"] = emp_email_res.get("email_source_section") or "employer_website_impressum"
+                    has_email = True
+                    logs.append(f"Stage 2c HTTP employer discovery found email: {emp_email_res['email']} ({parsed_details['email_type']})")
+                if emp_email_res.get("employer_website") and not parsed_details.get("employer_website"):
+                    parsed_details["employer_website"] = emp_email_res["employer_website"]
+                if emp_email_res.get("phone") and not parsed_details.get("phone"):
+                    parsed_details["phone"] = emp_email_res["phone"]
+                if emp_email_res.get("contact_person") and not parsed_details.get("contact_person"):
+                    parsed_details["contact_person"] = emp_email_res["contact_person"]
+                if not has_form and not has_ext_link and emp_email_res.get("direct_application_url"):
+                    parsed_details["direct_application_url"] = emp_email_res["direct_application_url"]
+                    parsed_details["has_form"] = bool(emp_email_res.get("has_form"))
+                    has_form = bool(parsed_details["has_form"])
+                    has_ext_link = True
+            except Exception as emp_pre_err:
+                logger.debug("Stage 2c HTTP employer discovery error for %s: %s", company, emp_pre_err)
 
         # ---------------------------------------------------------------------
-        # Stage 4: Employer Website Discovery
+        # Stage 3: Browser Fallback (Selenium) — Strictly bounded & minimized
         # ---------------------------------------------------------------------
-        if not (has_email or has_form or has_ext_link):
+        need_selenium = not (has_email or has_form or has_ext_link) and not (cancel_event is not None and cancel_event.is_set())
+        if need_selenium and (driver is not None or callable(driver_provider)):
+            from services.extraction_runtime import get_browser_pool_limiter
+            try:
+                with get_browser_pool_limiter().acquire(timeout=25.0, cancel_event=cancel_event):
+                    if driver is None and callable(driver_provider):
+                        try:
+                            driver = driver_provider()
+                        except Exception as drv_err:
+                            logger.debug("driver_provider error in Arbeitsagentur Stage 3: %s", drv_err)
+                    if driver is not None:
+                        if on_stage_change:
+                            on_stage_change("Selenium Fallback")
+                        logs.append("HTTP stages missing direct application channels, falling back to Stage 3 (Selenium)")
+                        sel_details = self.extract_with_selenium(
+                            driver,
+                            source_url,
+                            solver=captcha_solver,
+                            manual_captcha_handler=manual_captcha_handler,
+                        )
+                        logs.extend(sel_details.get("logs", []))
+
+                        for key, val in sel_details.items():
+                            if val and not parsed_details.get(key):
+                                parsed_details[key] = val
+                        if sel_details.get("email"):
+                            parsed_details["email_source_url"] = source_url
+                            parsed_details["email_source_section"] = "arbeitsagentur_kontaktdaten"
+
+                        has_email = bool(parsed_details.get("email") and "@" in parsed_details.get("email"))
+                        has_form = bool(parsed_details.get("has_form"))
+                        has_ext_link = bool(parsed_details.get("direct_application_url"))
+
+                        if parsed_details.get("manual_review_required"):
+                            if on_stage_change:
+                                on_stage_change("Manual Review")
+                            enriched.update(parsed_details)
+                            enriched["extraction_status"] = "manual_required"
+                            enriched["manual_review_required"] = True
+                            enriched["manual_review_reason"] = parsed_details.get("manual_review_reason") or "Human verification required"
+                            enriched["extraction_logs"] = logs
+                            return enriched
+            except (TimeoutError, RuntimeError) as lim_err:
+                logs.append(f"Stage 3 Selenium skipped: {lim_err}")
+
+        # ---------------------------------------------------------------------
+        # Stage 4: Employer Website Fallback (only if still missing contact/form)
+        # ---------------------------------------------------------------------
+        if not (has_email or has_form or has_ext_link) and not (cancel_event is not None and cancel_event.is_set()):
             if on_stage_change:
                 on_stage_change("Finding Application Form")
             logs.append("Stage 3 yielded no application channels, attempting Stage 4 (Employer Website Discovery)")
@@ -1421,32 +1591,6 @@ class ArbeitsagenturDetailExtractor:
             for key, val in discovery_details.items():
                 if val and not parsed_details.get(key):
                     parsed_details[key] = val
-
-        # ---------------------------------------------------------------------
-        # Stage 4b: Cached Employer Email Enrichment (even when form/link exists)
-        # ---------------------------------------------------------------------
-        has_email_now = bool(parsed_details.get("email") and "@" in str(parsed_details.get("email") or ""))
-        if not has_email_now and company:
-            try:
-                emp_email_res = self.discover_employer_email(
-                    company=company,
-                    location=location,
-                    existing_website=parsed_details.get("employer_website") or enriched.get("website") or "",
-                    direct_url=parsed_details.get("direct_application_url") or "",
-                    job_title=str(enriched.get("title") or parsed_details.get("ssr_title") or ""),
-                )
-                if emp_email_res.get("email") and "@" in emp_email_res["email"]:
-                    parsed_details["email"] = emp_email_res["email"]
-                    parsed_details["email_type"] = emp_email_res.get("email_type") or "impressum"
-                    logs.append(f"Stage 4b enriched employer email: {emp_email_res['email']} ({parsed_details['email_type']})")
-                if emp_email_res.get("employer_website") and not parsed_details.get("employer_website"):
-                    parsed_details["employer_website"] = emp_email_res["employer_website"]
-                if emp_email_res.get("phone") and not parsed_details.get("phone"):
-                    parsed_details["phone"] = emp_email_res["phone"]
-                if emp_email_res.get("contact_person") and not parsed_details.get("contact_person"):
-                    parsed_details["contact_person"] = emp_email_res["contact_person"]
-            except Exception as emp_enrich_err:
-                logger.debug("Stage 4b employer email enrichment error for %s: %s", company, emp_enrich_err)
 
         # Populate SSR occupation/title/description metadata onto enriched record for Stage B relevance verification
         if parsed_details.get("ssr_hauptberuf") and (not enriched.get("hauptberuf") or enriched.get("hauptberuf") == "N/A"):
@@ -1531,13 +1675,30 @@ class ArbeitsagenturDetailExtractor:
             enriched["manual_review_required"] = True
             enriched["manual_review_reason"] = parsed_details.get("manual_review_reason") or "Manual review required"
 
+        # Preserve exact provenance of where the email was found (vacancy vs employer website/Impressum)
+        prov_source_url = str(parsed_details.get("email_source_url") or source_url)
+        prov_section = str(parsed_details.get("email_source_section") or "arbeitsagentur_kontaktdaten")
+        enriched["email_source_url"] = prov_source_url
+        enriched["email_source_section"] = prov_section
+
+        # Require concrete employer ownership evidence before marking email verified
+        from services.contact_quality import assess_email, website_identity
+        emp_site_for_check = str(enriched.get("employer_website") or enriched.get("website") or "")
+        site_ok_for_check, _ = website_identity(emp_site_for_check, company, enriched) if emp_site_for_check else (False, "")
+        email_assessment = assess_email(enriched, emp_site_for_check, site_ok_for_check)
+        has_ownership_evidence = email_assessment.get("status") in ("verified_recruitment", "discovered") and bool(email_assessment.get("email"))
+        enriched["email_verified"] = bool(has_ownership_evidence)
+        if email_assessment.get("status") == "rejected":
+            enriched["email"] = ""
+            enriched["email_extracted"] = False
+
         from services.contamination_detector import attach_contact_provenance
         attach_contact_provenance(
             enriched,
-            source_url=source_url,
-            section="arbeitsagentur_kontaktdaten",
+            source_url=prov_source_url,
+            section=prov_section,
             extraction_method=enriched["extraction_method"],
-            verified=True,
+            verified=bool(has_ownership_evidence),
         )
 
         if enriched["email"] or enriched["has_form"] or enriched["direct_application_url"]:

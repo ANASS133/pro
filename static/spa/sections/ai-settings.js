@@ -449,10 +449,104 @@
             });
         }
 
+        // BundesAPI: authorization confirmation and technical settings use separate endpoints.
+        const baAuthConfirm = document.getElementById("ba-auth-confirm");
+        const baAuthBadge = document.getElementById("ba-auth-badge");
+        const baAuthMeta = document.getElementById("ba-auth-meta");
+        const baSaveBtn = document.getElementById("ba-settings-save-btn");
+        const baFields = {
+            min_interval_seconds: document.getElementById("ba-set-interval"),
+            retries: document.getElementById("ba-set-retries"),
+            page_size: document.getElementById("ba-set-page-size"),
+            max_pages: document.getElementById("ba-set-max-pages"),
+            default_max_results: document.getElementById("ba-set-max-results"),
+        };
+
+        function renderBundesAuthorization(status) {
+            if (!baAuthConfirm) return;
+            const confirmed = Boolean(status.authorization && status.authorization.confirmed);
+            baAuthConfirm.checked = confirmed;
+            if (baAuthBadge) {
+                baAuthBadge.textContent = confirmed ? "Enabled" : "Disabled";
+                baAuthBadge.className = `ai-status-pill ${confirmed ? "pill-active" : "pill-inactive"}`;
+            }
+            if (baAuthMeta) {
+                baAuthMeta.textContent = confirmed && status.authorization.confirmed_at
+                    ? `Confirmed ${new Date(status.authorization.confirmed_at).toLocaleString()}.`
+                    : "Collection is blocked until confirmed.";
+            }
+        }
+
+        async function fetchBundesSettings() {
+            if (!baSaveBtn) return;
+            try {
+                const res = await fetch("/api/bundesapi/status");
+                const data = await res.json();
+                if (!data.success) throw new Error(data.message || "Status unavailable");
+                renderBundesAuthorization(data);
+                for (const [key, input] of Object.entries(baFields)) {
+                    if (input) input.value = data.settings[key] ?? "";
+                }
+            } catch (err) {
+                if (baAuthBadge) baAuthBadge.textContent = "Unavailable";
+                showAlert(`BundesAPI settings: ${err.message}`, false);
+            }
+        }
+
+        if (baAuthConfirm) {
+            baAuthConfirm.addEventListener("change", async () => {
+                const wanted = baAuthConfirm.checked;
+                try {
+                    const res = await fetch("/api/bundesapi/authorization", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ confirmed: wanted }),
+                    });
+                    const data = await res.json();
+                    if (!data.success) throw new Error(data.message || "Failed to save");
+                    renderBundesAuthorization(data);
+                    showAlert(wanted ? "BundesAPI collection enabled." : "BundesAPI collection disabled.");
+                } catch (err) {
+                    baAuthConfirm.checked = !wanted;
+                    showAlert(`Error: ${err.message}`, false);
+                }
+            });
+        }
+
+        if (baSaveBtn) {
+            baSaveBtn.addEventListener("click", async () => {
+                const body = {};
+                for (const [key, input] of Object.entries(baFields)) {
+                    if (!input) continue;
+                    const raw = input.value.trim();
+                    body[key] = raw === "" ? null : Number(raw);
+                }
+                baSaveBtn.disabled = true;
+                try {
+                    const res = await fetch("/api/bundesapi/settings", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(body),
+                    });
+                    const data = await res.json();
+                    if (!data.success) throw new Error(data.message || "Failed to save");
+                    for (const [key, input] of Object.entries(baFields)) {
+                        if (input) input.value = data.settings[key] ?? "";
+                    }
+                    showAlert("BundesAPI settings saved.");
+                } catch (err) {
+                    showAlert(`Error: ${err.message}`, false);
+                } finally {
+                    baSaveBtn.disabled = false;
+                }
+            });
+        }
+
         return {
             show() {
                 fetchSettings();
                 fetchUsage();
+                fetchBundesSettings();
             },
             hide() {}
         };

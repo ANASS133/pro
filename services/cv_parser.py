@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from pypdf import PdfReader
 
-from services.document_classifier import DocumentClassifier, DocumentType, INSTITUTIONAL_SIGNATURES
+from services.document_classifier import DocumentClassifier, INSTITUTIONAL_SIGNATURES
 
 logger = logging.getLogger(__name__)
 

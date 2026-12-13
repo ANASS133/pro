@@ -479,26 +479,5 @@ class DailySearchRunner:
             "matches": saved_records,
         }
 
-    def run_daily_search_all_clients(self, max_per_client: int = 5) -> Dict[str, Any]:
-        """Runs daily search for all active clients."""
-        clients = client_manager.list_clients()
-        results = []
-        total_matches = 0
-        total_cover_letters = 0
-
-        for c in clients:
-            cid = c["id"]
-            res = self.run_daily_search_for_client(cid, max_jobs=max_per_client)
-            results.append(res)
-            total_matches += res.get("new_matches_count", 0)
-            total_cover_letters += res.get("cover_letters_created", 0)
-
-        return {
-            "total_clients": len(clients),
-            "total_new_matches": total_matches,
-            "total_cover_letters": total_cover_letters,
-            "client_results": results,
-        }
-
 
 daily_search_runner = DailySearchRunner()

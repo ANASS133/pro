@@ -1,6 +1,6 @@
 import pytest
 from services.profession_intelligence import profession_intelligence
-from scraper.overpass_scraper import OverpassBusinessScraper
+from services.gosom_maps_scraper import build_german_queries, get_profession_search_terms
 
 
 class TestCategoryOsmMapping:
@@ -78,24 +78,18 @@ class TestCategoryOsmMapping:
         assert any("hostel" in t for t in tags)
         assert any("veterinary" in t for t in tags)
 
-    def test_overpass_query_builder_with_categories(self):
-        """Verify OverpassBusinessScraper builds query with resolved tags and aborts on empty tags."""
-        scraper = OverpassBusinessScraper()
-        
-        # 1. Hotelfachmann categories
-        q = scraper.build_query(
-            city="Köln",
-            categories=["Hotel", "Gasthof & Pension"],
-            profession_context="Hotelfachmann",
+    def test_gosom_query_builder_with_categories(self):
+        """Verify build_german_queries builds city-targeted German Google Maps queries cleanly."""
+        qs = build_german_queries(
+            profession="Ausbildung als Hotelfachmann",
+            location="Köln",
+            custom_categories=["Hotel", "Gasthof & Pension"],
+            max_terms=2,
+            max_cities=1,
         )
-        assert 'area["name"="Köln"]' in q
-        assert "tourism" in q and "hotel" in q
-        assert "node['craft']" not in q
-        assert "node['office']" not in q
+        assert len(qs) == 2
+        assert qs[0]["query"] == "Hotel Köln"
+        assert qs[1]["query"] == "Gasthof & Pension Köln"
 
-        # 2. Unknown category returns empty query ""
-        q_unknown = scraper.build_query(
-            city="Köln",
-            categories=["CompletelyBogusCategory"],
-        )
-        assert q_unknown == ""
+        terms = get_profession_search_terms("Ausbildung als Dachdecker")
+        assert any("Dachdeck" in t for t in terms)

@@ -6,7 +6,7 @@ from email import encoders
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from .throttler import DomainThrottler
 from .validator import EmailValidator
@@ -142,64 +142,4 @@ class EmailSender:
             return True, f"Email sent successfully to {clean_recipient}"
         except Exception as exc:
             return False, f"Failed to send: {exc}"
-
-    def send_batch(
-        self,
-        recipients_data: List[Dict],
-        subject_template: str,
-        body_template: str,
-        body_html_template: Optional[str] = None,
-        attachments: Optional[List] = None,
-        delay_seconds: float = 2.0,
-    ) -> List[Dict[str, Any]]:
-        """
-        Sends emails to multiple recipients reusing a single persistent SMTP connection.
-        Recipients data: list of dicts with 'email', 'name', 'company', etc.
-        """
-        results = []
-        try:
-            with self._open_connection() as server:
-                for idx, item in enumerate(recipients_data):
-                    to_email = item.get("email") or item.get("recipient")
-                    clean_recipient = EmailValidator.normalize_email(to_email)
-                    if not clean_recipient:
-                        results.append({"email": to_email, "success": False, "error": "Invalid email address"})
-                        continue
-
-                    # Cooldown check
-                    allowed, reason = self.throttler.can_send(clean_recipient)
-                    if not allowed:
-                        results.append({"email": clean_recipient, "success": False, "error": f"Throttled: {reason}"})
-                        continue
-
-                    try:
-                        # Template interpolation
-                        context = item.get("context", item)
-                        subject = subject_template
-                        body = body_template
-                        body_html = body_html_template
-
-                        for k, v in context.items():
-                            token = "{{" + str(k) + "}}"
-                            subject = subject.replace(token, str(v or ""))
-                            body = body.replace(token, str(v or ""))
-                            if body_html:
-                                body_html = body_html.replace(token, str(v or ""))
-
-                        message = self.build_message(clean_recipient, subject, body, body_html, attachments)
-                        server.sendmail(self.sender_email, clean_recipient, message.as_string())
-                        self.throttler.record_send(clean_recipient, subject=subject)
-                        results.append({"email": clean_recipient, "success": True, "error": None})
-                    except Exception as err:
-                        logger.error(f"Failed to send in batch to {clean_recipient}: {err}")
-                        results.append({"email": clean_recipient, "success": False, "error": str(err)})
-
-                    if delay_seconds > 0 and idx < len(recipients_data) - 1:
-                        import time
-                        time.sleep(delay_seconds)
-        except Exception as conn_err:
-            logger.error(f"Batch SMTP connection failed: {conn_err}")
-            results.append({"email": "all", "success": False, "error": f"Connection failed: {conn_err}"})
-
-        return results
 

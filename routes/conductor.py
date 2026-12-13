@@ -12,7 +12,7 @@ Provides full dashboard control for autonomous orchestration:
 from datetime import datetime, timezone
 import logging
 import uuid
-from flask import Blueprint, jsonify, render_template, request
+from flask import Blueprint, jsonify, request
 from services.conductor_engine import conductor_engine
 from services.conductor_store import conductor_store
 from services.conductor_whatsapp_liaison import conductor_whatsapp_liaison
@@ -21,21 +21,6 @@ from services.email_reply_monitor import email_reply_monitor
 logger = logging.getLogger(__name__)
 
 conductor_bp = Blueprint("conductor", __name__)
-
-
-@conductor_bp.route("/conductor", methods=["GET"])
-@conductor_bp.route("/autopilot", methods=["GET"])
-def conductor_page():
-    """Render the JobScout SPA shell with Conductor section active."""
-    import os
-    supabase_url = os.getenv("VITE_SUPABASE_URL", os.getenv("SUPABASE_URL", ""))
-    supabase_anon_key = os.getenv("VITE_SUPABASE_ANON_KEY", os.getenv("SUPABASE_ANON_KEY", ""))
-    return render_template(
-        "app_shell.html",
-        initial_section="conductor",
-        supabase_url=supabase_url,
-        supabase_anon_key=supabase_anon_key,
-    )
 
 
 @conductor_bp.route("/api/conductor/status", methods=["GET"])

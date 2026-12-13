@@ -42,15 +42,20 @@ class IhkScraper:
         self,
         keyword: str = "",
         location: str = "",
-        max_jobs: int = 40,
+        max_jobs: Optional[int] = None,
+        progress_callback=None,
+        should_stop=None,
     ) -> List[Dict]:
         """
         Fetches apprenticeship positions from the official IHK Lehrstellenbörse.
-        Supports pagination via parameter page.
+        Paginates automatically until no more results, rate limit, cancellation, or optional max_jobs.
         """
         all_jobs: List[Dict] = []
         seen_refs = set()
         page = 1
+        effective_limit: Optional[int] = int(max_jobs) if (max_jobs is not None and int(max_jobs) > 0) else None
+        stop_reason = "exhausted"
+        stop_note = ""
         search_kw = str(keyword or "").strip()
         search_loc = str(location or "").strip()
 
@@ -58,10 +63,15 @@ class IhkScraper:
             "IHK fetch start: keyword='%s', location='%s', max_jobs=%s",
             search_kw,
             search_loc,
-            max_jobs,
+            effective_limit if effective_limit is not None else "unlimited",
         )
 
-        while len(all_jobs) < max_jobs:
+        while effective_limit is None or len(all_jobs) < effective_limit:
+            if callable(should_stop) and should_stop():
+                stop_reason = "cancelled"
+                stop_note = f"Stopped early at page {page}."
+                break
+
             params = {
                 "page": page,
                 "jobs": search_kw,
@@ -72,9 +82,15 @@ class IhkScraper:
 
             try:
                 logger.info("Fetching IHK Lehrstellenbörse page %s", page)
-                resp = self.session.get(self.BASE_URL, params=params, timeout=12)
+                resp = self.session.get(self.BASE_URL, params=params, timeout=15)
                 resp.encoding = "utf-8"
+                if resp.status_code == 429:
+                    stop_reason = "rate_limited"
+                    stop_note = f"IHK rate limit (HTTP 429) at page {page}; results may be partial."
+                    break
                 if resp.status_code != 200:
+                    stop_reason = "source_limit" if page > 1 else "source_error"
+                    stop_note = f"IHK returned HTTP {resp.status_code} at page {page}."
                     logger.warning("IHK page %s returned status %s", page, resp.status_code)
                     break
 
@@ -82,6 +98,7 @@ class IhkScraper:
                 cards = soup.find_all("section", class_="job")
 
                 if not cards:
+                    stop_reason = "exhausted"
                     logger.info("No more job cards found on IHK page %s", page)
                     break
 
@@ -95,9 +112,10 @@ class IhkScraper:
                     seen_refs.add(ref)
                     all_jobs.append(job)
                     new_jobs_count += 1
-                    if len(all_jobs) >= max_jobs:
+                    if effective_limit is not None and len(all_jobs) >= effective_limit:
+                        stop_reason = "custom_limit"
+                        stop_note = f"Stopped at custom limit ({effective_limit} vacancies)."
                         break
-
 
                 logger.info(
                     "IHK page %s: found %s cards, added %s new (total=%s)",
@@ -106,18 +124,36 @@ class IhkScraper:
                     new_jobs_count,
                     len(all_jobs),
                 )
+                if callable(progress_callback):
+                    try:
+                        progress_callback({"page": page, "total_fetched": len(all_jobs), "page_jobs": new_jobs_count})
+                    except Exception:
+                        pass
+
+                if effective_limit is not None and len(all_jobs) >= effective_limit:
+                    break
 
                 if new_jobs_count == 0 or len(cards) < 5:
+                    stop_reason = "exhausted"
                     break
 
                 page += 1
                 time.sleep(0.3)
 
             except Exception as exc:
+                stop_reason = "source_error"
+                stop_note = f"IHK stopped at page {page}: {exc}"
                 logger.warning("Error fetching IHK page %s: %s", page, exc)
                 break
 
         self.total_jobs_fetched = len(all_jobs)
+        self.coverage_info = {
+            "stop_reason": stop_reason,
+            "note": stop_note,
+            "pages_fetched": page,
+            "total_fetched": self.total_jobs_fetched,
+            "custom_limit": effective_limit,
+        }
         logger.info("IHK fetch complete. Total: %s", self.total_jobs_fetched)
         return all_jobs
 

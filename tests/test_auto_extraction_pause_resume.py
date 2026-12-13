@@ -134,7 +134,8 @@ class AutoExtractionPauseResumeTestCase(unittest.TestCase):
         # Mock WorkingEmailExtractor so worker loop processes remaining jobs safely and quickly
         def mock_process_job(job_record, profession_keyword=""):
             res = dict(job_record)
-            res["email"] = f"resumed_{res.get('title')}@test.de"
+            # Must be a valid address: counters report unique valid emails as exported to Excel.
+            res["email"] = f"resumed_{str(res.get('title')).replace(' ', '_').lower()}@test.de"
             res["email_extracted"] = True
             res["extraction_status"] = "completed"
             res["_extracted"] = True

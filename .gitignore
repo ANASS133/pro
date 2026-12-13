@@ -36,6 +36,7 @@ captcha_attempt_*.png
 static/captcha_latest.png
 static/uploads/
 data/
+tools/gmaps-scraper/
 search_cache.json
 email_campaigns.json
 extraction_progress.json
@@ -53,3 +54,7 @@ extraction_results.xlsx
 !scraper/
 !email_sender/
 !pdf_generator/
+
+# Regression datasets built from real exports (contain personal contact data; local only)
+tests/fixtures/hamburg_pflegefachmann_20261212/
+tests/fixtures/search_export_isolation/

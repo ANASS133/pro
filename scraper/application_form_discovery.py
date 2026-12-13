@@ -764,6 +764,7 @@ def normalize_job_opportunity_row(
     # 4. Direct application URL / mailto correction
     raw_direct = str(row.get("direct_application_url") or "").strip()
     demoted_employer_site = ""
+    pre_rejected: List[Dict] = []
     if "mailto:" in raw_direct.lower():
         m = re.search(r"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw_direct, re.I)
         if m and not email_val:
@@ -779,6 +780,9 @@ def normalize_job_opportunity_row(
         if not is_dir_ok and raw_direct.startswith(("http://", "https://")) and ("generic employer" in dir_reason.lower() or "career root" in dir_reason.lower()):
             demoted_employer_site = raw_direct
         direct_app_url = clean_dir_url if is_dir_ok else ""
+        if not is_dir_ok and raw_direct and "authentication/registration" in str(dir_reason).lower():
+            pre_rejected.append({"field": "direct_application_url", "value": raw_direct,
+                                 "reason": str(dir_reason), "source_url": job_listing_url})
 
     # 5. Form discovery validation (reject generic portal roots like jobs.hogapage.de)
     if discovery_result is not None:
@@ -823,7 +827,12 @@ def normalize_job_opportunity_row(
         phone_val = clean_phone if (is_phone_ok and clean_phone not in PORTAL_SUPPORT_PHONES) else ""
 
     # 7. Recruiter / Contact person sanitization (strip addresses, street markers)
-    raw_contact = row.get("contact_person") or row.get("arbeitsgeber")
+    # 'arbeitsgeber' holds the employer name; only treat it as a contact when it is not
+    # simply the company (older exports stored the contact person in that column).
+    raw_arbeitsgeber = str(row.get("arbeitsgeber") or "").strip()
+    if raw_arbeitsgeber.casefold() in {company_str.casefold(), ""}:
+        raw_arbeitsgeber = ""
+    raw_contact = row.get("contact_person") or raw_arbeitsgeber
     if raw_contact is None or str(raw_contact).strip().lower() in ("nan", "none", "null", ""):
         contact_val = ""
     else:
@@ -982,6 +991,21 @@ def normalize_job_opportunity_row(
         "application_final_url",
         "extraction_completed",
         "manual_review_reason",
+        "rejected_contacts",
+        "email_status",
+        "email_evidence",
+        "employer_website_verified",
+        "employer_website_evidence",
+        "contact_person_reliable",
+        "contact_person_evidence",
+        "vacancy_type",
+        "search_mode",
+        "opportunity_type",
+        "stellenangebotsart",
+        "angebotsart",
+        "description",
+        "job_type",
+        "maps_url",
         "search_query",
         "normalized_requested_occupation",
         "detected_job_occupation",
@@ -991,4 +1015,10 @@ def normalize_job_opportunity_row(
     ):
         if prov_key in row:
             out[prov_key] = row[prov_key]
-    return out
+    # Final contact-quality pass: ownership/evidence for emails, link typing,
+    # contact-person and salutation reliability, employer name, vacancy type.
+    from services.contact_quality import assess_record
+    out["salutation_hint"] = str(row.get("anrede") or "")
+    if pre_rejected:
+        out["rejected_contacts"] = list(out.get("rejected_contacts") or []) + pre_rejected
+    return assess_record(out)

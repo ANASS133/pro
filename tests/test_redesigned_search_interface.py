@@ -15,15 +15,16 @@ class TestRedesignedSearchInterface(unittest.TestCase):
     # -------------------------------------------------------------------------
     # Scenario A: Ausbildung mode + all sources
     # -------------------------------------------------------------------------
+    @patch("services.linkedin_jobspy_scraper.LinkedInJobSpyScraper.fetch_jobs", return_value=[])
     @patch("scraper.ihk_scraper.IhkScraper.fetch_jobs", return_value=[])
     @patch("scraper.aubi_plus_scraper.AubiPlusScraper.fetch_jobs", return_value=[])
     @patch("scraper.azubiyo_scraper.AzubiyoScraper.fetch_jobs", return_value=[])
     @patch("scraper.ausbildung_de_scraper.AusbildungDeScraper.fetch_jobs", return_value=[])
-    @patch("scraper.overpass_scraper.OverpassBusinessScraper.search_businesses")
+    @patch("services.gosom_maps_scraper.GosomMapsScraper.search_businesses")
     @patch("scraper.google_maps_ausbildung_verifier.GoogleMapsAusbildungVerifier.verify_business")
     @patch("scraper.enhanced_api_scraper.EnhancedJobScraper.fetch_all_jobs")
     def test_scenario_a_ausbildung_all_sources(
-        self, mock_fetch_aa, mock_verify_ausb, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk
+        self, mock_fetch_aa, mock_verify_ausb, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk, mock_li
     ):
         mock_fetch_aa.return_value = [
             {
@@ -67,15 +68,16 @@ class TestRedesignedSearchInterface(unittest.TestCase):
     # -------------------------------------------------------------------------
     # Scenario B: Arbeit mode + all sources
     # -------------------------------------------------------------------------
+    @patch("services.linkedin_jobspy_scraper.LinkedInJobSpyScraper.fetch_jobs", return_value=[])
     @patch("scraper.ihk_scraper.IhkScraper.fetch_jobs", return_value=[])
     @patch("scraper.aubi_plus_scraper.AubiPlusScraper.fetch_jobs", return_value=[])
     @patch("scraper.azubiyo_scraper.AzubiyoScraper.fetch_jobs", return_value=[])
     @patch("scraper.ausbildung_de_scraper.AusbildungDeScraper.fetch_jobs", return_value=[])
-    @patch("scraper.overpass_scraper.OverpassBusinessScraper.search_businesses")
+    @patch("services.gosom_maps_scraper.GosomMapsScraper.search_businesses")
     @patch("scraper.google_maps_ausbildung_verifier.GoogleMapsAusbildungVerifier.verify_business_for_arbeit")
     @patch("scraper.enhanced_api_scraper.EnhancedJobScraper.fetch_all_jobs")
     def test_scenario_b_arbeit_all_sources(
-        self, mock_fetch_aa, mock_verify_arbeit, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk
+        self, mock_fetch_aa, mock_verify_arbeit, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk, mock_li
     ):
         mock_fetch_aa.return_value = [
             {
@@ -118,14 +120,15 @@ class TestRedesignedSearchInterface(unittest.TestCase):
     # -------------------------------------------------------------------------
     # Scenario C: Nur Jobbörsen (Google Maps must not be called)
     # -------------------------------------------------------------------------
+    @patch("services.linkedin_jobspy_scraper.LinkedInJobSpyScraper.fetch_jobs", return_value=[])
     @patch("scraper.ihk_scraper.IhkScraper.fetch_jobs", return_value=[])
     @patch("scraper.aubi_plus_scraper.AubiPlusScraper.fetch_jobs", return_value=[])
     @patch("scraper.azubiyo_scraper.AzubiyoScraper.fetch_jobs", return_value=[])
     @patch("scraper.ausbildung_de_scraper.AusbildungDeScraper.fetch_jobs", return_value=[])
-    @patch("scraper.overpass_scraper.OverpassBusinessScraper.search_businesses")
+    @patch("services.gosom_maps_scraper.GosomMapsScraper.search_businesses")
     @patch("scraper.enhanced_api_scraper.EnhancedJobScraper.fetch_all_jobs")
     def test_scenario_c_job_portals_only(
-        self, mock_fetch_aa, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk
+        self, mock_fetch_aa, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk, mock_li
     ):
         mock_fetch_aa.return_value = []
 
@@ -143,7 +146,7 @@ class TestRedesignedSearchInterface(unittest.TestCase):
     # -------------------------------------------------------------------------
     # Scenario D: Nur Google Maps (Portals must not be called)
     # -------------------------------------------------------------------------
-    @patch("scraper.overpass_scraper.OverpassBusinessScraper.search_businesses")
+    @patch("services.gosom_maps_scraper.GosomMapsScraper.search_businesses")
     @patch("scraper.google_maps_ausbildung_verifier.GoogleMapsAusbildungVerifier.verify_business_for_arbeit")
     @patch("scraper.enhanced_api_scraper.EnhancedJobScraper.fetch_all_jobs")
     def test_scenario_d_google_maps_only(self, mock_fetch_aa, mock_verify_arbeit, mock_overpass):
@@ -174,12 +177,13 @@ class TestRedesignedSearchInterface(unittest.TestCase):
     # -------------------------------------------------------------------------
     # Scenario E: Empty location (Nationwide)
     # -------------------------------------------------------------------------
+    @patch("services.linkedin_jobspy_scraper.LinkedInJobSpyScraper.fetch_jobs", return_value=[])
     @patch("scraper.ihk_scraper.IhkScraper.fetch_jobs", return_value=[])
     @patch("scraper.aubi_plus_scraper.AubiPlusScraper.fetch_jobs", return_value=[])
     @patch("scraper.azubiyo_scraper.AzubiyoScraper.fetch_jobs", return_value=[])
     @patch("scraper.ausbildung_de_scraper.AusbildungDeScraper.fetch_jobs", return_value=[])
     @patch("scraper.enhanced_api_scraper.EnhancedJobScraper.fetch_all_jobs")
-    def test_scenario_e_empty_location(self, mock_fetch_aa, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk):
+    def test_scenario_e_empty_location(self, mock_fetch_aa, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk, mock_li):
         mock_fetch_aa.return_value = [
             {
                 "title": "Softwareentwickler Remote",
@@ -263,7 +267,9 @@ class TestRedesignedSearchInterface(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as tmp_dir:
             with patch("app.AUTO_EXTRACTION_EXPORT_DIR", Path(tmp_dir)):
-                response = self.client.get("/api/search/download")
+                from app import search_cache, search_runs
+                search_runs["schema-run"] = {"keyword": "Fachinformatiker", "jobs": list(search_cache.get("jobs", []))}
+                response = self.client.get("/api/search/download?search_run_id=schema-run")
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", response.content_type)
                 raw_bytes = response.data
@@ -277,8 +283,7 @@ class TestRedesignedSearchInterface(unittest.TestCase):
     # Scenario G: Template & UI Specification Checks
     # -------------------------------------------------------------------------
     def test_scenario_g_template_elements(self):
-        with open("templates/app_shell.html", "r", encoding="utf-8") as f:
-            content = f.read()
+        content = self.client.get("/").get_data(as_text=True)
 
         # Row 1: Mode segmented control with Ausbildung / Arbeit
         self.assertIn('name="mode"', content)
@@ -301,13 +306,13 @@ class TestRedesignedSearchInterface(unittest.TestCase):
 
         # Search Sources options
         self.assertIn('value="all"', content)
-        self.assertIn('value="job_portals"', content)
-        self.assertIn('value="google_maps"', content)
+        self.assertIn('data-source-preset="job_portals"', content)
+        self.assertIn('data-source-preset="google_maps"', content)
 
         # Publication Period options
-        self.assertIn('value="7days"', content)
-        self.assertIn('value="14days"', content)
-        self.assertIn('value="30days"', content)
+        catalog = self.client.get("/api/search/sources").get_json()
+        self.assertTrue(catalog["sources"]["arbeitsagentur"]["publication"])
+        self.assertIn("publication_days", catalog["defaults"]["arbeitsagentur"])
 
         # Radius options
         self.assertIn('name="radius"', content)

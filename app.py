@@ -48,10 +48,7 @@ from scraper.working_email_extractor import WorkingEmailExtractor
 from scraper.application_form_discovery import (
     normalize_job_opportunity_row,
 )
-from services.manual_captcha_service import (
-    get_manual_captcha_manager,
-    ManualCaptchaManager,
-)
+from services.manual_captcha_service import get_manual_captcha_manager
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -102,7 +99,6 @@ from services.profession_intelligence import profession_intelligence
 from services.geographic_batching import geographic_batching
 from services.pdf_session_store import (
     _pdf_sessions,
-    _email_transfer_sessions,
     PDF_LAYOUT_DEFAULTS,
     save_email_transfer_session,
     get_email_transfer_session,
@@ -129,18 +125,11 @@ def create_app(config: Optional[Dict[str, Any]] = None) -> Flask:
     app_instance.register_blueprint(conductor_bp)
     app_instance.register_blueprint(cover_letters_bp)
     app_instance.register_blueprint(search_bp)
+    app_instance.extensions["search_excel_dataframe"] = lambda records: _build_excel_export_dataframe(records)
 
     return app_instance
 
 app = create_app()
-
-import sys
-from services.conductor_engine import conductor_engine
-if "unittest" not in sys.modules and "pytest" not in sys.modules and os.getenv("DISABLE_CONDUCTOR_DAEMON", "false").lower() not in ("true", "1", "yes"):
-    try:
-        conductor_engine.start()
-    except Exception as _cond_err:
-        logger.warning(f"Could not start JobScout Conductor daemon: {_cond_err}")
 
 # Reset any uncompleted jobs from previous server run
 try:
@@ -224,11 +213,13 @@ PARALLEL_EXPORT_DIR = Path("data") / "parallel_exports"
 auto_extraction_jobs_lock = threading.RLock()
 auto_extraction_threads_lock = threading.RLock()
 auto_extraction_threads: Dict[str, threading.Thread] = {}
+auto_extraction_cancel_events: Dict[str, threading.Event] = {}
+auto_extraction_run_tokens: Dict[str, str] = {}
 AUTO_JOBS_STORE_PATH = Path("data") / "progress" / "auto_extraction_jobs.json"
 auto_extraction_jobs: Dict[str, Dict] = {}
-search_runs_lock = threading.RLock()
+# search_runs / search_runs_lock come from services.search_state (imported above) so that
+# blueprints and services (e.g. multi_source_search) share the very same run store.
 SEARCH_RUNS_STORE_PATH = Path("data") / "progress" / "search_runs.json"
-search_runs: Dict[str, Dict] = {}
 ausbildungen_update_jobs_lock = threading.Lock()
 ausbildungen_update_jobs: Dict[str, Dict] = {}
 captcha_context_lock = threading.Lock()
@@ -555,6 +546,9 @@ def _is_valid_export_url(value: Any) -> bool:
         parsed = urlparse(candidate)
     except (TypeError, ValueError):
         return False
+    host = (parsed.hostname or "").lower()
+    if "@" in (parsed.netloc or "") or "." not in host or host.startswith(("mailto", "tel")):
+        return False
     return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc) and " " not in candidate
 
 
@@ -588,8 +582,10 @@ def _build_excel_export_dataframe(
     )
     from services.data_validator import validate_application_url
     from services.application_url_validator import is_structural_generic_homepage
+    from services.contact_quality import assess_record
 
     input_records = [dict(r) for r in (records or []) if isinstance(r, dict)]
+    quality_records: List[Dict] = []
     cleaned_records, _ = detect_and_clean_cross_employer_contamination(input_records)
 
     rows: List[Dict] = []
@@ -658,6 +654,10 @@ def _build_excel_export_dataframe(
                     if ok_leg:
                         normalized["direct_application_url"] = clean_cand
                         break
+        # Export-level fallbacks above may have changed links: re-run the quality pass so
+        # login walls/job-board pages never survive and link types stay consistent.
+        normalized = assess_record(normalized)
+
         if normalized.get("direct_application_url"):
             if normalized.get("email"):
                 normalized["application_method"] = "both"
@@ -716,11 +716,47 @@ def _build_excel_export_dataframe(
             column: _neutralize_excel_formula(normalized.get(column, ""))
             for column in target_cols
         })
+        quality_records.append(normalized)
 
     final_cols = list(EXCEL_EXPORT_COLUMNS)
     if include_diagnostic_columns and rows:
         final_cols = list(rows[0].keys())
-    return pd.DataFrame(rows, columns=final_cols)
+    df = pd.DataFrame(rows, columns=final_cols)
+    # Rich per-row records (evidence, rejected contacts) for the workbook's extra sheets
+    # and for counters that must match the written file exactly.
+    df.attrs["quality_records"] = quality_records
+    return df
+
+
+def _export_quality_metrics(df: pd.DataFrame) -> Dict[str, Any]:
+    from services.contact_quality import quality_metrics
+    return quality_metrics(df.attrs.get("quality_records") or [])
+
+
+def _write_quality_workbook(
+    file_path: Path,
+    df: pd.DataFrame,
+    sheet_name: str = "Stellenangebote",
+    extra_sheets: Optional[List[Tuple[str, pd.DataFrame]]] = None,
+) -> Dict[str, Any]:
+    """Write the 18-column contract as the FIRST sheet (every reader uses it), followed by
+    contact evidence, rejected contacts and quality metrics. Returns the metrics."""
+    from services.contact_quality import (
+        EVIDENCE_COLUMNS, REJECTED_COLUMNS, evidence_rows, metrics_rows, rejected_rows,
+    )
+    records = df.attrs.get("quality_records") or []
+    metrics = _export_quality_metrics(df)
+    with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+        for name, frame in extra_sheets or []:
+            frame.to_excel(writer, sheet_name=name[:31], index=False)
+        pd.DataFrame(evidence_rows(records), columns=EVIDENCE_COLUMNS).map(
+            _neutralize_excel_formula).to_excel(writer, sheet_name="Kontaktnachweise", index=False)
+        pd.DataFrame(rejected_rows(records), columns=REJECTED_COLUMNS).map(
+            _neutralize_excel_formula).to_excel(writer, sheet_name="Abgelehnte Kontakte", index=False)
+        pd.DataFrame(metrics_rows(metrics), columns=["metric", "value"]).to_excel(
+            writer, sheet_name="Qualität", index=False)
+    return metrics
 
 
 def _write_spreadsheet_records(file_path: Path, records: List[Dict]) -> None:
@@ -731,7 +767,7 @@ def _write_spreadsheet_records(file_path: Path, records: List[Dict]) -> None:
         return
     if suffix in {".xlsx", ".xls"}:
         df = _build_excel_export_dataframe(records)
-        df.to_excel(file_path, index=False)
+        _write_quality_workbook(file_path, df)
         return
     raise ValueError(f"Unsupported spreadsheet type: {file_path.suffix}")
 
@@ -753,6 +789,8 @@ def _build_job_dedupe_key(job: Dict) -> str:
     title = str(job.get("title") or "").strip().lower()
     loc = str(job.get("city") or job.get("location") or "").strip().lower()
     start = str(job.get("start_date") or "").strip().lower()
+    if start in {"n/a", "nan", "none", "k. a.", "k.a."}:
+        start = ""
 
     if company and title:
         return f"tuple:{company}|{title}|{loc}|{start}"
@@ -921,22 +959,10 @@ def _merge_job_records(existing_rows: List[Dict], new_rows: List[Dict]) -> List[
     Merges job opportunities while preserving ALL records regardless of email.
     When a duplicate vacancy key is encountered, enriches missing fields in the existing record.
     """
-    merged: List[Dict] = []
-    key_to_record: Dict[str, Dict] = {}
-
-    for source_rows in (existing_rows or [], new_rows or []):
-        for row in source_rows:
-            if not isinstance(row, dict):
-                continue
-            normalized_row = normalize_job_opportunity_row(row)
-            key = _build_job_dedupe_key(normalized_row)
-            if key in key_to_record:
-                _enrich_existing_record(key_to_record[key], normalized_row)
-                continue
-            key_to_record[key] = normalized_row
-            merged.append(normalized_row)
-
-    return merged
+    from services.vacancy_identity import merge_vacancies
+    normalized = [normalize_job_opportunity_row(row)
+                  for row in list(existing_rows or []) + list(new_rows or []) if isinstance(row, dict)]
+    return merge_vacancies(normalized)
 
 
 _merge_records_by_email = _merge_job_records
@@ -957,8 +983,11 @@ def _get_running_ausbildungen_update_for_file(filename: str) -> Optional[Dict]:
 
 
 def _create_ausbildungen_update_job(file_path: Path, mode: str = "incremental") -> Dict:
-    existing_rows = _load_spreadsheet_records(file_path)
-    domain_name = _format_auto_export_domain_name(file_path)
+    from services.ausbildung_catalog import get_catalog_entry_by_filename
+
+    catalog_entry = get_catalog_entry_by_filename(file_path.name)
+    existing_rows = _load_spreadsheet_records(file_path) if file_path.exists() else []
+    domain_name = (catalog_entry or {}).get("title") or _format_auto_export_domain_name(file_path)
     existing_row_count = len(existing_rows)
     job_id = str(uuid.uuid4())
     now = datetime.now().isoformat()
@@ -1004,44 +1033,6 @@ def _create_ausbildungen_update_job(file_path: Path, mode: str = "incremental") 
         ausbildungen_update_jobs[job_id] = payload
 
     return dict(payload)
-
-
-def _wait_for_continue_ausbildungen_update(job_id: str, error_message: str) -> bool:
-    if not _set_ausbildungen_update_job(
-        job_id,
-        phase="captcha",
-        paused=True,
-        captcha_needed=True,
-        continue_requested=False,
-        last_error=error_message,
-    ):
-        return False
-
-    _set_captcha_context("ausbildungen_update", job_id)
-
-    while True:
-        time.sleep(1)
-        with ausbildungen_update_jobs_lock:
-            job = ausbildungen_update_jobs.get(job_id)
-            if not job:
-                _clear_captcha_context("ausbildungen_update", job_id)
-                return False
-
-            if job.get("stop_requested") or not job.get("is_running"):
-                job["paused"] = False
-                job["captcha_needed"] = False
-                job["updated_at"] = datetime.now().isoformat()
-                _clear_captcha_context("ausbildungen_update", job_id)
-                return False
-
-            if job.get("continue_requested"):
-                job["paused"] = False
-                job["captcha_needed"] = False
-                job["continue_requested"] = False
-                job["last_error"] = ""
-                job["updated_at"] = datetime.now().isoformat()
-                _clear_captcha_context("ausbildungen_update", job_id)
-                return True
 
 
 def _set_ausbildungen_update_job(job_id: str, **kwargs) -> bool:
@@ -2116,6 +2107,8 @@ def _get_email_sender_instance(sender_email: str, app_password: str):
 
 def _render_email_template_with_row(template_text: str, row: Dict) -> str:
     row_data = row if isinstance(row, dict) else {}
+    from services.contact_quality import collapse_legacy_greeting
+    template_text = collapse_legacy_greeting(template_text or "", row_data)
     exact_lookup: Dict[str, object] = {}
     lower_lookup: Dict[str, object] = {}
     normalized_lookup: Dict[str, object] = {}
@@ -2393,21 +2386,6 @@ def _wait_for_continue_manual(error_message: str) -> bool:
                 extraction_status["paused"] = False
                 extraction_status["continue_requested"] = False
                 extraction_status["last_error"] = ""
-                return True
-
-
-def _wait_for_continue_auto(error_message: str) -> bool:
-    _set_auto_status(paused=True, continue_requested=False, last_error=error_message)
-    while True:
-        time.sleep(1)
-        with status_lock:
-            if auto_extraction_status["stop_requested"] or not auto_extraction_status["is_running"]:
-                auto_extraction_status["paused"] = False
-                return False
-            if auto_extraction_status["continue_requested"]:
-                auto_extraction_status["paused"] = False
-                auto_extraction_status["continue_requested"] = False
-                auto_extraction_status["last_error"] = ""
                 return True
 
 
@@ -2854,35 +2832,25 @@ def _load_auto_extraction_jobs_from_disk() -> Dict[str, Dict]:
 
 
 def _save_search_runs_to_disk() -> None:
-    try:
-        SEARCH_RUNS_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with search_runs_lock:
-            serializable_runs = {}
-            for rid, rdata in search_runs.items():
-                if isinstance(rdata, dict):
-                    serializable_runs[rid] = {
-                        k: v for k, v in rdata.items()
-                        if not k.startswith("_")
-                    }
-        tmp_path = SEARCH_RUNS_STORE_PATH.with_suffix(".tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(serializable_runs, f, ensure_ascii=False)
-        tmp_path.replace(SEARCH_RUNS_STORE_PATH)
-    except Exception as exc:
-        logger.warning("Could not persist search runs: %s", exc)
+    """Use the authoritative shared run store; legacy progress files are read-only."""
+    from services.search_state import _save_search_runs_to_disk as save_runs
+    save_runs()
 
 
 def _load_search_runs_from_disk() -> Dict[str, Dict]:
-    if not SEARCH_RUNS_STORE_PATH.exists():
-        return {}
-    try:
-        with SEARCH_RUNS_STORE_PATH.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return data
-    except Exception as exc:
-        logger.warning("Could not load search runs: %s", exc)
-    return {}
+    """Read legacy-only runs, with authoritative shared snapshots taking precedence."""
+    from services.search_state import _load_search_runs_from_disk as load_shared
+    legacy = {}
+    if SEARCH_RUNS_STORE_PATH.exists():
+        try:
+            with SEARCH_RUNS_STORE_PATH.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                legacy = data
+        except Exception as exc:
+            logger.warning("Could not load legacy search runs: %s", exc)
+    legacy.update(load_shared())
+    return legacy
 
 
 def _is_job_finished(job_record: Dict) -> bool:
@@ -2941,8 +2909,10 @@ def normalize_job_platform(job_record: Optional[Dict]) -> str:
         return "AUBI-plus"
     if any(k in raw for k in ["ihk", "lehrstellen"]):
         return "IHK"
-    if any(k in raw for k in ["google_maps", "google-maps", "google maps", "maps", "overpass", "gmaps"]):
+    if any(k in raw for k in ["google_maps", "google-maps", "google maps", "maps", "gmaps"]):
         return "Google Maps"
+    if "linkedin" in raw:
+        return "LinkedIn"
 
     # Only inspect URL if source / portal wasn't specified
     if not raw:
@@ -2957,6 +2927,8 @@ def normalize_job_platform(job_record: Optional[Dict]) -> str:
             return "AUBI-plus"
         if "lehrstellen-boerse.de" in url or "ihk" in url:
             return "IHK"
+        if "linkedin.com" in url:
+            return "LinkedIn"
         if "google.com/maps" in url or "maps.google" in url or bool(job_record.get("maps_url")):
             return "Google Maps"
 
@@ -2998,8 +2970,8 @@ def _persist_job_progress(job_id: str, jobs: List[Dict], current_index: int, job
 
 
 def _recover_auto_job_from_progress(job_id: str) -> Optional[Dict]:
-    job_specific_file = Path("data") / "progress" / f"auto_extraction_progress_{job_id}.json"
-    fallback_file = Path("data") / "progress" / "auto_extraction_progress.json"
+    job_specific_file = PROGRESS_DIR / f"auto_extraction_progress_{job_id}.json"
+    fallback_file = PROGRESS_DIR / "auto_extraction_progress.json"
     progress_file = job_specific_file if job_specific_file.exists() else fallback_file
     if not progress_file.exists():
         return None
@@ -3007,7 +2979,7 @@ def _recover_auto_job_from_progress(job_id: str) -> Optional[Dict]:
         with progress_file.open("r", encoding="utf-8") as f:
             pdata = json.load(f)
         file_job_id = pdata.get("job_id")
-        if file_job_id and file_job_id != job_id and progress_file == fallback_file:
+        if (file_job_id and file_job_id != job_id) or (progress_file == fallback_file and file_job_id != job_id):
             return None
         last_index = int(pdata.get("last_index", -1))
         total = int(pdata.get("total", 0))
@@ -3015,24 +2987,25 @@ def _recover_auto_job_from_progress(job_id: str) -> Optional[Dict]:
         extracted_jobs = pdata.get("jobs", []) or []
 
         all_jobs = []
+        origin_run = {}
         with search_runs_lock:
             for s_run in search_runs.values():
                 if isinstance(s_run, dict) and s_run.get("auto_job_id") == job_id:
-                    all_jobs = list(s_run.get("jobs") or [])
+                    if pdata.get("search_run_id") and pdata["search_run_id"] != s_run.get("search_run_id"):
+                        return None
+                    origin_run = s_run
+                    all_jobs = copy.deepcopy(s_run.get("jobs") or [])
                     break
-        cached = _load_search_cache_from_disk()
-        if not all_jobs:
-            if cached.get("jobs"):
-                all_jobs = list(cached.get("jobs") or [])
+        cached = origin_run  # Only metadata belonging to this extraction's run.
 
         if not all_jobs:
             all_jobs = extracted_jobs
-        elif len(all_jobs) >= len(extracted_jobs):
-            for idx, ej in enumerate(extracted_jobs):
-                if idx < len(all_jobs) and isinstance(ej, dict):
-                    all_jobs[idx].update(ej)
         else:
-            all_jobs = extracted_jobs
+            from services.vacancy_identity import _can_merge
+            for target in all_jobs:
+                update = next((ej for ej in extracted_jobs if isinstance(ej, dict) and _can_merge(target, ej)), None)
+                if update:
+                    target.update(copy.deepcopy(update))
 
         final_total = max(total, len(all_jobs), len(extracted_jobs))
         finished_count = sum(1 for j in all_jobs if _is_job_finished(j))
@@ -3051,7 +3024,7 @@ def _recover_auto_job_from_progress(job_id: str) -> Optional[Dict]:
 
         recovered_job = {
             "job_id": job_id,
-            "search_run_id": pdata.get("search_run_id") or "",
+            "search_run_id": pdata.get("search_run_id") or origin_run.get("search_run_id") or "",
             "keyword": pdata.get("keyword") or cached.get("keyword") or "",
             "location": pdata.get("location") or cached.get("location") or "",
             "published_since": _normalize_published_since(pdata.get("published_since") or cached.get("published_since") or "all"),
@@ -3119,8 +3092,8 @@ def _recover_auto_job_from_progress(job_id: str) -> Optional[Dict]:
 
 def _sync_progress_into_job(job_id: str) -> None:
     """Syncs the latest extracted contact details from disk into in-memory job records."""
-    job_specific_file = Path("data") / "progress" / f"auto_extraction_progress_{job_id}.json"
-    fallback_file = Path("data") / "progress" / "auto_extraction_progress.json"
+    job_specific_file = PROGRESS_DIR / f"auto_extraction_progress_{job_id}.json"
+    fallback_file = PROGRESS_DIR / "auto_extraction_progress.json"
     progress_file = job_specific_file if job_specific_file.exists() else fallback_file
     if not progress_file.exists():
         return
@@ -3128,13 +3101,15 @@ def _sync_progress_into_job(job_id: str) -> None:
         with progress_file.open("r", encoding="utf-8") as f:
             pdata = json.load(f)
         file_job_id = pdata.get("job_id")
-        if file_job_id and file_job_id != job_id:
+        if (file_job_id and file_job_id != job_id) or (progress_file == fallback_file and file_job_id != job_id):
             return
         extracted_jobs = pdata.get("jobs", []) or []
         if not extracted_jobs:
             return
         job = auto_extraction_jobs.get(job_id)
         if not job:
+            return
+        if pdata.get("search_run_id") and pdata["search_run_id"] != job.get("search_run_id"):
             return
         existing_jobs = job.get("jobs") or []
         if isinstance(existing_jobs, list):
@@ -3151,13 +3126,17 @@ def _sync_progress_into_job(job_id: str) -> None:
                 "extraction_status",
                 "extraction_method",
                 "required_documents",
+                "rejected_contacts",
+                "employer_website",
+                "employer_relationships",
             )
-            for idx, ej in enumerate(extracted_jobs):
-                if idx < len(existing_jobs) and isinstance(ej, dict):
-                    target = existing_jobs[idx]
-                    if isinstance(target, dict):
-                        for k in fields_to_sync:
-                            if k in ej and ej[k] is not None and ej[k] != "":
+            from services.vacancy_identity import _can_merge
+            for target in existing_jobs:
+                if isinstance(target, dict):
+                    ej = next((row for row in extracted_jobs if isinstance(row, dict) and _can_merge(target, row)), None)
+                    if ej:
+                        for k in set(fields_to_sync) | {key for key in ej if key.startswith(("email_", "phone_", "contact_person_", "application_url_", "form_link_"))}:
+                            if k in ej and ej[k] is not None:
                                 target[k] = ej[k]
     except Exception as exc:
         logger.debug("Syncing progress into job %s: %s", job_id, exc)
@@ -3174,7 +3153,9 @@ except Exception as _e:
 try:
     _loaded_search_runs = _load_search_runs_from_disk()
     if _loaded_search_runs:
-        search_runs.update(_loaded_search_runs)
+        with search_runs_lock:
+            for _rid, _run in _loaded_search_runs.items():
+                search_runs.setdefault(_rid, _run)
 except Exception as _e:
     logger.warning("Startup load of search runs skipped: %s", _e)
 
@@ -3185,6 +3166,8 @@ def _create_auto_extraction_job(
     job_id = str(uuid.uuid4())
     now = datetime.now().isoformat()
     effective_run_id = str(search_run_id or "").strip() or f"run_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+    from services.search_exports import prepare_run_rows
+    jobs = prepare_run_rows(jobs, effective_run_id)
 
     with auto_extraction_jobs_lock:
         auto_extraction_jobs[job_id] = {
@@ -3245,7 +3228,7 @@ def _create_auto_extraction_job(
                 for w in range(1, 5)
             },
             "activity_feed": [],
-            "jobs": [dict(job) for job in jobs],
+            "jobs": copy.deepcopy(jobs),
             "last_error": "",
             "created_at": now,
             "updated_at": now,
@@ -3262,7 +3245,7 @@ def _create_auto_extraction_job(
                 "keyword": keyword,
                 "location": location,
                 "published_since": _normalize_published_since(published_since),
-                "jobs": [dict(job) for job in jobs],
+                "jobs": copy.deepcopy(jobs),
                 "total": len(jobs),
                 "audit": {},
                 "created_at": now,
@@ -3283,40 +3266,15 @@ def _set_auto_job_status(job_id: str, **kwargs) -> bool:
     return True
 
 
-def _wait_for_continue_auto_job(job_id: str, error_message: str) -> bool:
-    if not _set_auto_job_status(
-        job_id,
-        paused=True,
-        continue_requested=False,
-        last_error=error_message,
-    ):
-        return False
-    _save_auto_extraction_jobs_to_disk()
-
-    while True:
-        time.sleep(1)
-        with auto_extraction_jobs_lock:
-            job = auto_extraction_jobs.get(job_id)
-            if not job:
-                return False
-            if job.get("stop_requested") or not job.get("is_running"):
-                job["paused"] = False
-                job["updated_at"] = datetime.now().isoformat()
-                _save_auto_extraction_jobs_to_disk()
-                return False
-            if job.get("continue_requested"):
-                job["paused"] = False
-                job["continue_requested"] = False
-                job["last_error"] = ""
-                job["updated_at"] = datetime.now().isoformat()
-                _save_auto_extraction_jobs_to_disk()
-                return True
-
-
 def _run_auto_extraction_job(job_id: str):
     worker_extractors = {}
+    retired_extractors = []
+    cancel_event = threading.Event()
+    run_token = uuid.uuid4().hex
     with auto_extraction_threads_lock:
         auto_extraction_threads[job_id] = threading.current_thread()
+        auto_extraction_cancel_events[job_id] = cancel_event
+        auto_extraction_run_tokens[job_id] = run_token
     try:
         with auto_extraction_jobs_lock:
             job = auto_extraction_jobs.get(job_id)
@@ -3383,9 +3341,18 @@ def _run_auto_extraction_job(job_id: str):
         from services.captcha_monitor import get_captcha_tracker
         captcha_tracker = get_captcha_tracker(job_id)
 
-        max_workers = int(os.getenv("AUTO_EXTRACTION_WORKERS", "4"))
+        from services.extraction_runtime import get_browser_pool_limiter
+
+        raw_workers = int(os.getenv("AUTO_EXTRACTION_WORKERS", os.getenv("AUTO_EXTRACTION_HTTP_WORKERS", "8")))
+        max_workers = max(1, min(16, raw_workers))
+        max_browsers = max(1, int(os.getenv("AUTO_EXTRACTION_MAX_BROWSERS", "2")))
+        get_browser_pool_limiter(max_browsers=max_browsers)
+
         worker_profiles = load_worker_network_profiles(max_workers=max_workers)
         verify_all_worker_connections(worker_profiles)
+        # Respect mocked/smaller worker_profiles dicts in unit tests
+        if worker_profiles:
+            max_workers = min(max_workers, len(worker_profiles))
 
         with auto_extraction_jobs_lock:
             cj = auto_extraction_jobs.get(job_id)
@@ -3442,6 +3409,8 @@ def _run_auto_extraction_job(job_id: str):
                         network_profile=prof,
                         job_id=job_id,
                     )
+                if hasattr(w_ext, "cancel_event"):
+                    w_ext.cancel_event = cancel_event
                 return w_id, w_ext, None
             except Exception as ext_err:
                 return w_id, None, ext_err
@@ -3492,6 +3461,8 @@ def _run_auto_extraction_job(job_id: str):
         def _worker_task_job(i, job_record):
             nonlocal completed_count, finished_jobs_count, unclaimed_tasks, total_time_spent
             job_record = dict(job_record or {})
+            if cancel_event.is_set():
+                return i, job_record
             with auto_extraction_jobs_lock:
                 current_job = auto_extraction_jobs.get(job_id)
                 if not current_job or not current_job.get("is_running") or current_job.get("paused") or current_job.get("stop_requested"):
@@ -3499,6 +3470,9 @@ def _run_auto_extraction_job(job_id: str):
 
             w_id = worker_slots.get()
             slot_released = False
+            if cancel_event.is_set():
+                worker_slots.put(w_id)
+                return i, job_record
             with auto_extraction_jobs_lock:
                 current_job = auto_extraction_jobs.get(job_id)
                 if not current_job or not current_job.get("is_running") or current_job.get("paused") or current_job.get("stop_requested"):
@@ -3710,7 +3684,7 @@ def _run_auto_extraction_job(job_id: str):
                             unique_emails_seen.add(norm_email)
                             cj["emails_found"] = len(unique_emails_seen)
                             is_new_email = True
-                            if email_type in ("direct", "official_listing", "recruitment") or (email_type != "impressum"):
+                            if email_type in ("direct", "official_listing", "recruitment"):
                                 cj["recruitment_emails"] = int(cj.get("recruitment_emails") or 0) + 1
 
                     if has_form:
@@ -3736,7 +3710,7 @@ def _run_auto_extraction_job(job_id: str):
                     feed = cj.setdefault("activity_feed", [])
                     ts = datetime.now().strftime("%H:%M:%S")
                     if is_new_email:
-                        badge = "Recruitment" if email_type != "impressum" else "Impressum"
+                        badge = {"recruitment": "Recruitment", "impressum": "Impressum"}.get(email_type, "General")
                         feed.append({
                             "timestamp": ts,
                             "type": "email",
@@ -3933,9 +3907,17 @@ def _run_auto_extraction_job(job_id: str):
                                 w_ext.driver = None
                         continue
 
-                    # 3. Second attempt (after grace period): force-evict wedged task and replenish worker slot
+                    # 3. Second attempt (after grace period): force-evict wedged task, isolate wedged extractor, and replenish slot
                     term_at = float(active_meta.get("terminated_at") or now_ts)
                     if now_ts - term_at >= min(2.0, task_timeout * 0.25):
+                        # Retire wedged extractor so the next task NEVER overlaps on the same instance/driver/session
+                        old_ext = worker_extractors.get(w_id)
+                        if old_ext is not None:
+                            retired_extractors.append(old_ext)
+                        _, fresh_ext, _ = _init_single_worker(w_id)
+                        if fresh_ext is not None:
+                            worker_extractors[w_id] = fresh_ext
+
                         with progress_lock:
                             evicted_job_indices.add(stalled_idx)
                             worker_active_task.pop(w_id, None)
@@ -3963,15 +3945,17 @@ def _run_auto_extraction_job(job_id: str):
                                         ws["current_stage"] = "Waiting for task..." if unclaimed_tasks > 0 else "Idle"
                                         ws["current_job"] = f"Timed out {str(active_meta.get('company') or '')[:20]}"
                                     cj["active_workers"] = sum(1 for w in cj.get("workers", {}).values() if w.get("status") == "working")
-                        worker_slots.put(w_id)
+                        if fresh_ext is not None:
+                            worker_slots.put(w_id)
                         wedged_fut = idx_to_future.get(stalled_idx)
                         if wedged_fut in pending_futures:
                             pending_futures.discard(wedged_fut)
         finally:
-            # Let in-flight (non-evicted) tasks finish so their results are persisted, but never block forever.
+            # Let in-flight (non-evicted) tasks finish briefly; on pause/stop abort quickly via cancel_event.
             in_flight = [f for f, f_idx in futures.items() if not f.done() and f_idx not in evicted_job_indices]
             if in_flight:
-                wait(in_flight, timeout=task_timeout)
+                shutdown_wait = min(3.0, task_timeout) if cancel_event.is_set() else task_timeout
+                wait(in_flight, timeout=shutdown_wait)
                 for f in in_flight:
                     if f.done() and not f.cancelled():
                         try:
@@ -4070,6 +4054,9 @@ def _run_auto_extraction_job(job_id: str):
                             w["current_stage"] = "Paused"
                             w["current_job"] = "Paused"
 
+        # Live tallies are provisional; the final counters match the exported rows.
+        _sync_auto_job_quality_counters(job_id, [j for j in jobs if isinstance(j, dict)])
+
         # Persist checkpoint & disk store
         from services.debounced_writer import flush_all_debounced_writers
         _persist_job_progress(job_id, jobs, processed_count, job, immediate=True)
@@ -4088,9 +4075,13 @@ def _run_auto_extraction_job(job_id: str):
         from services.debounced_writer import flush_all_debounced_writers
         flush_all_debounced_writers()
     finally:
+        cancel_event.set()
         with auto_extraction_threads_lock:
-            auto_extraction_threads.pop(job_id, None)
-        for ext in worker_extractors.values():
+            if auto_extraction_run_tokens.get(job_id) == run_token:
+                auto_extraction_threads.pop(job_id, None)
+                auto_extraction_cancel_events.pop(job_id, None)
+                auto_extraction_run_tokens.pop(job_id, None)
+        for ext in list(worker_extractors.values()) + retired_extractors:
             try:
                 ext.close()
             except Exception:
@@ -4126,9 +4117,14 @@ def _run_ausbildungen_update_job(job_id: str):
             job["updated_at"] = datetime.now().isoformat()
 
         if not file_path.exists():
-            raise FileNotFoundError(f"Export file not found: {file_path.name}")
-
-        existing_rows = _load_spreadsheet_records(file_path)
+            from services.ausbildung_catalog import get_catalog_entry_by_filename
+            if mode == "incremental" and get_catalog_entry_by_filename(file_path.name):
+                AUTO_EXTRACTION_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+                existing_rows = []
+            else:
+                raise FileNotFoundError(f"Export file not found: {file_path.name}")
+        else:
+            existing_rows = _load_spreadsheet_records(file_path)
         existing_emails = _extract_valid_emails_from_records(existing_rows)
 
         # ------------------------------------------------------------------
@@ -4485,19 +4481,25 @@ def money():
 
 @app.route("/api/ausbildungen/files", methods=["GET"])
 def ausbildungen_files_api():
-    export_files = _list_auto_extraction_export_files()
-    payload_files: List[Dict] = []
+    from services.ausbildung_catalog import build_catalog_cards
 
-    for item in export_files:
-        filename = str(item.get("filename") or "").strip()
-        file_payload = dict(item)
-        file_payload["active_job"] = _get_running_ausbildungen_update_for_file(filename)
-        payload_files.append(file_payload)
+    only_scraped = request.args.get("only_scraped", "false").lower() in {"1", "true", "yes"}
+    export_files = _list_auto_extraction_export_files()
+    cards = build_catalog_cards(export_files, active_job_lookup=_get_running_ausbildungen_update_for_file)
+    scraped_count = sum(1 for c in cards if c.get("scraped"))
+    total_leads = sum(int(c.get("row_count") or 0) for c in cards if c.get("scraped"))
+    payload_files = [c for c in cards if c.get("scraped")] if only_scraped else cards
 
     return jsonify(
         {
             "success": True,
             "files": payload_files,
+            "summary": {
+                "total_catalog": len(cards),
+                "scraped_count": scraped_count,
+                "not_scraped_count": len(cards) - scraped_count,
+                "total_leads": total_leads,
+            },
             "updated_at": datetime.now().isoformat(),
         }
     )
@@ -4544,9 +4546,16 @@ def start_ausbildungen_update():
             }
         )
 
+    from services.ausbildung_catalog import get_catalog_entry_by_filename
+
     file_path = _resolve_auto_extraction_export_path(filename)
+    catalog_entry = get_catalog_entry_by_filename(filename)
     if not file_path:
-        return jsonify({"success": False, "message": "Exportdatei nicht gefunden"}), 404
+        if mode == "incremental" and catalog_entry:
+            AUTO_EXTRACTION_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+            file_path = (AUTO_EXTRACTION_EXPORT_DIR / catalog_entry["filename"]).resolve()
+        else:
+            return jsonify({"success": False, "message": "Exportdatei nicht gefunden"}), 404
 
     try:
         payload = _create_ausbildungen_update_job(file_path, mode=mode)
@@ -4681,18 +4690,41 @@ def ausbildungen_merge_files():
             return jsonify({"success": False, "message": f"File {path.name} is currently updating and cannot be merged."}), 400
         resolved_paths.append(path)
 
+    # Only files of exactly the same normalized profession may be merged; files of
+    # different professions are never merged, even within the same category.
+    from services.ausbildung_catalog import export_profession_key
+
+    if len({p.resolve() for p in resolved_paths}) < 2:
+        return jsonify({"success": False, "message": "At least 2 different files must be selected for merging."}), 400
+    profession_keys = {p.name: export_profession_key(p.name) for p in resolved_paths}
+    unknown = sorted(name for name, key in profession_keys.items() if not key)
+    if unknown:
+        return jsonify({
+            "success": False,
+            "message": f"Cannot determine the profession of: {', '.join(unknown)}. Only files of the same profession can be merged.",
+        }), 400
+    distinct_professions = sorted(set(profession_keys.values()))
+    if len(distinct_professions) != 1:
+        return jsonify({
+            "success": False,
+            "message": "Files from different professions cannot be merged: " + ", ".join(distinct_professions),
+        }), 400
+    profession_id = distinct_professions[0]
+    # Check the same sanitized name the merged file is written under.
+    if output_name and export_profession_key(f"{re.sub(r'[^\w\-_]', '_', output_name)}.xlsx") != profession_id:
+        return jsonify({
+            "success": False,
+            "message": "The output file name must belong to the same profession as the merged files.",
+        }), 400
+
     try:
         all_records: List[Dict] = []
         total_input_rows = 0
-        detected_topics: List[str] = []
 
         for p in resolved_paths:
             recs = _load_spreadsheet_records(p)
             total_input_rows += len(recs)
             all_records.extend(recs)
-            dname = _format_auto_export_domain_name(p)
-            if dname and dname != "unbekannt":
-                detected_topics.append(dname)
 
         if not all_records:
             return jsonify({"success": False, "message": "The selected files do not contain any records."}), 400
@@ -4736,12 +4768,8 @@ def ausbildungen_merge_files():
                 clean_stem = Path(clean_stem).stem
             merged_filename = f"{clean_stem}.xlsx"
         else:
-            topic_slug = "dataset"
-            if detected_topics:
-                from collections import Counter
-                most_common = Counter(detected_topics).most_common(1)[0][0]
-                topic_slug = re.sub(r"[^\w]+", "_", most_common).strip("_")
-            merged_filename = f"merged_{topic_slug}_{timestamp_str}.xlsx"
+            # Name the output after the profession so it stays in the same profession group.
+            merged_filename = f"merged_{profession_id}_{timestamp_str}.xlsx"
 
         merged_path = AUTO_EXTRACTION_EXPORT_DIR / merged_filename
         _write_spreadsheet_records(merged_path, final_records)
@@ -7286,28 +7314,80 @@ def _build_download_filename(keyword: str, fallback: str) -> str:
     return f"{cleaned or fallback}.xlsx"
 
 
+EXPORT_BACKUP_DIR = Path(__file__).resolve().parent / "data" / "export_backups"
+
+
+def _backup_export_file(file_path: Path) -> Optional[Path]:
+    """Copy an export before rows are moved out of it (outside the listed export folder)."""
+    try:
+        if not file_path.exists():
+            return None
+        target_dir = EXPORT_BACKUP_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / file_path.name
+        shutil.copy2(file_path, target)
+        return target
+    except Exception as exc:
+        logger.warning("Could not back up %s before moving rows: %s", file_path, exc)
+        return None
+
+
+def _employment_export_filename(keyword: str, catalog_entry: Optional[Dict] = None) -> str:
+    """Canonical file for direct-employment vacancies; never labelled as Ausbildung."""
+    core = str((catalog_entry or {}).get("title") or keyword or "").strip()
+    core = re.sub(r"^\s*ausbildung\s+(?:als|zum|zur|f(?:ü|ue)r)\s+", "", core, flags=re.I)
+    slug = _sanitize_export_slug(core.replace("ü", "ue").replace("ö", "oe").replace("ä", "ae").replace("ß", "ss"),
+                                 fallback="stellen")
+    return f"stellen_{slug}.xlsx"
+
+
+def _split_rows_by_vacancy_type(rows: List[Dict]) -> Tuple[List[Dict], List[Dict]]:
+    from services.contact_quality import classify_vacancy_type
+    ausbildung: List[Dict] = []
+    employment: List[Dict] = []
+    for row in rows:
+        (employment if classify_vacancy_type(row) == "employment" else ausbildung).append(row)
+    return ausbildung, employment
+
+
 def _save_auto_extraction_export_records(
     records: List[Dict],
     keyword: str,
     fallback_slug: str,
     suffix: str = "",
     unconfirmed_records: Optional[List[Dict]] = None,
+    mode: Optional[str] = None,
+    include_cached_unconfirmed: bool = False,
+    search_run_id: Optional[str] = None,
 ) -> Path:
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    slug = _sanitize_export_slug(keyword, fallback=fallback_slug)
-    normalized_suffix = str(suffix or "").strip()
-    file_stem = f"{timestamp}_{slug}"
-    if normalized_suffix:
-        file_stem = f"{file_stem}_{normalized_suffix}"
+    if search_run_id:
+        from services.search_exports import save_run_export
+        return save_run_export(records, keyword, search_run_id, _build_excel_export_dataframe,
+                               metadata={"mode": mode or "", "export_kind": "search_run"})
+    from services.ausbildung_catalog import match_catalog_entry
 
-    file_path = AUTO_EXTRACTION_EXPORT_DIR / f"{file_stem}.xlsx"
+    mode_clean = str(mode or "").strip().lower()
+    if mode_clean == "arbeit":
+        records = [dict(r, search_mode=r.get("search_mode") or "arbeit") for r in (records or []) if isinstance(r, dict)]
+    catalog_entry = match_catalog_entry(keyword)
+    AUTO_EXTRACTION_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    if catalog_entry:
+        file_path = AUTO_EXTRACTION_EXPORT_DIR / catalog_entry["filename"]
+    else:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        slug = _sanitize_export_slug(keyword, fallback=fallback_slug)
+        normalized_suffix = str(suffix or "").strip()
+        file_stem = f"{timestamp}_{slug}"
+        if normalized_suffix:
+            file_stem = f"{file_stem}_{normalized_suffix}"
+
+        file_path = AUTO_EXTRACTION_EXPORT_DIR / f"{file_stem}.xlsx"
 
     confirmed_rows: List[Dict] = []
     unconfirmed_rows: List[Dict] = list(unconfirmed_records or [])
 
-    # Fallback to search_cache unconfirmed if not explicitly passed
-    if not unconfirmed_rows:
-        unconfirmed_rows = list(search_cache.get("unconfirmed_maps_companies") or [])
+    # The legacy include_cached_unconfirmed argument remains accepted for callers,
+    # but another run's shared Maps cache is never an export input.
 
     for r in (records or []):
         src = str(r.get("source") or "").lower()
@@ -7317,11 +7397,7 @@ def _save_auto_extraction_export_records(
             if r.get("is_verified_vacancy") is True or r.get("opportunity_type") == "VERIFIED_AUSBILDUNG":
                 confirmed_rows.append(normalize_job_opportunity_row(r))
             elif r.get("opportunity_type") == "POTENTIAL_EMPLOYER":
-                row = normalize_job_opportunity_row(r)
-                if not row.get("Titel") or row.get("Titel") in {"k. A.", ""}:
-                    cat = r.get("target_category") or r.get("category") or "Initiativbewerbung"
-                    row["Titel"] = f"Potenzieller Ausbildungsbetrieb ({cat})"
-                confirmed_rows.append(row)
+                unconfirmed_rows.append(dict(r))
             else:
                 emails_val = r.get("email") or (
                     ", ".join(r.get("emails", [])) if isinstance(r.get("emails"), list) else ""
@@ -7343,49 +7419,106 @@ def _save_auto_extraction_export_records(
         else:
             confirmed_rows.append(normalize_job_opportunity_row(r))
 
-    df_confirmed = _build_excel_export_dataframe(confirmed_rows)
+    # Direct-employment vacancies never go into an Ausbildung file: split them into their
+    # own canonical "stellen_*" export. Distinct vacancies are preserved by the merge key.
+    targets: List[Tuple[Path, List[Dict], str, bool]] = []
+    primary_path = file_path
+    if catalog_entry:
+        ausbildung_rows, employment_rows = _split_rows_by_vacancy_type(confirmed_rows)
+        if ausbildung_rows or not employment_rows:
+            targets.append((file_path, ausbildung_rows, "Ausbildungsplätze", True))
+        if employment_rows:
+            emp_path = AUTO_EXTRACTION_EXPORT_DIR / _employment_export_filename(keyword, catalog_entry)
+            targets.append((emp_path, employment_rows, "Stellenangebote", False))
+            if len(employment_rows) >= len(ausbildung_rows):
+                primary_path = emp_path
+    else:
+        targets.append((file_path, confirmed_rows, "Ausbildungsplätze" if mode_clean != "arbeit" else "Stellenangebote", True))
 
-    with pd.ExcelWriter(file_path, engine="openpyxl") as writer:
-        df_confirmed.to_excel(writer, sheet_name="Ausbildungsplätze", index=False)
-        if unconfirmed_rows:
-            seen_unconfirmed = set()
-            deduped_unconfirmed = []
-            for item in unconfirmed_rows:
-                key = (
-                    str(item.get("Unternehmen") or item.get("company") or "").lower(),
-                    str(item.get("Website") or item.get("website") or "").lower(),
-                )
-                if key not in seen_unconfirmed:
-                    seen_unconfirmed.add(key)
-                    deduped_unconfirmed.append({
-                        "Unternehmen": item.get("Unternehmen") or item.get("company") or "",
-                        "Kategorie/Branche": item.get("Kategorie/Branche") or item.get("target_category") or "",
-                        "Adresse": item.get("Adresse") or item.get("location") or item.get("address") or "",
-                        "Stadt": item.get("Stadt") or item.get("city") or "",
-                        "Website": item.get("Website") or item.get("website") or item.get("url") or "",
-                        "E-Mail": item.get("E-Mail") or item.get("email") or "",
-                        "Telefon": item.get("Telefon") or item.get("phone") or "",
-                        "Quelle": "Google Maps",
-                        "Status": item.get("Status") or item.get("status") or "Unbestätigt: Keine verifizierte Ausschreibung",
-                        "Verifizierungs-Notiz": item.get("Verifizierungs-Notiz") or item.get("verification_notes") or "Keine passende Ausbildung auf Website gefunden",
-                        "Relevanz-Score": item.get("Relevanz-Score") or item.get("smart_relevance_score") or "",
-                        "Google Maps URL": item.get("Google Maps URL") or item.get("maps_url") or "",
-                    })
-            unconfirmed_export_rows = [{
-                "title": "Unbestätigter Ausbildungsbetrieb",
-                "company": item.get("Unternehmen") or "",
-                "city": item.get("Stadt") or "",
-                "location": item.get("Adresse") or "",
-                "email": item.get("E-Mail") or "",
-                "phone": item.get("Telefon") or "",
-                "employer_website": item.get("Website") or "",
-                "source": item.get("Quelle") or "Google Maps",
-                "extraction_status": item.get("Status") or "unconfirmed",
-            } for item in deduped_unconfirmed]
-            df_unconfirmed = _build_excel_export_dataframe(unconfirmed_export_rows)
-            df_unconfirmed.to_excel(writer, sheet_name="Unbestätigte Betriebe (Maps)", index=False)
+    unconfirmed_frame: Optional[pd.DataFrame] = None
+    if unconfirmed_rows:
+        seen_unconfirmed = set()
+        deduped_unconfirmed = []
+        for item in unconfirmed_rows:
+            key = (
+                str(item.get("Unternehmen") or item.get("company") or "").lower(),
+                str(item.get("Website") or item.get("website") or "").lower(),
+            )
+            if key not in seen_unconfirmed:
+                seen_unconfirmed.add(key)
+                deduped_unconfirmed.append({
+                    "Unternehmen": item.get("Unternehmen") or item.get("company") or "",
+                    "Kategorie/Branche": item.get("Kategorie/Branche") or item.get("target_category") or "",
+                    "Adresse": item.get("Adresse") or item.get("location") or item.get("address") or "",
+                    "Stadt": item.get("Stadt") or item.get("city") or "",
+                    "Website": item.get("Website") or item.get("website") or item.get("url") or "",
+                    "E-Mail": item.get("E-Mail") or item.get("email") or "",
+                    "Telefon": item.get("Telefon") or item.get("phone") or "",
+                    "Quelle": "Google Maps",
+                    "Status": item.get("Status") or item.get("status") or "Unbestätigt: Keine verifizierte Ausschreibung",
+                    "Verifizierungs-Notiz": item.get("Verifizierungs-Notiz") or item.get("verification_notes") or "Keine passende Ausbildung auf Website gefunden",
+                    "Relevanz-Score": item.get("Relevanz-Score") or item.get("smart_relevance_score") or "",
+                    "Google Maps URL": item.get("Google Maps URL") or item.get("maps_url") or "",
+                })
+        unconfirmed_export_rows = [{
+            "title": "Unbestätigter Ausbildungsbetrieb",
+            "company": item.get("Unternehmen") or "",
+            "city": item.get("Stadt") or "",
+            "location": item.get("Adresse") or "",
+            "email": item.get("E-Mail") or "",
+            "phone": item.get("Telefon") or "",
+            "employer_website": item.get("Website") or "",
+            "source": item.get("Quelle") or "Google Maps",
+            "extraction_status": item.get("Status") or "unconfirmed",
+        } for item in deduped_unconfirmed]
+        unconfirmed_frame = _build_excel_export_dataframe(unconfirmed_export_rows)
 
-    return file_path
+    if catalog_entry and file_path.exists():
+        # Move direct-employment rows already stored in the Ausbildung file into the
+        # employment file (after a backup), so neither file mixes the two kinds.
+        try:
+            existing_catalog_rows = _load_spreadsheet_records(file_path)
+            kept_rows, moved_rows = _split_rows_by_vacancy_type(
+                [normalize_job_opportunity_row(r) for r in existing_catalog_rows]
+            )
+            if moved_rows:
+                _backup_export_file(file_path)
+                emp_path = AUTO_EXTRACTION_EXPORT_DIR / _employment_export_filename(keyword, catalog_entry)
+                emp_target = next((t for t in targets if t[0] == emp_path), None)
+                if emp_target is None:
+                    targets.append((emp_path, [], "Stellenangebote", False))
+                    emp_target = targets[-1]
+                emp_target[1].extend(moved_rows)
+                if not any(t[0] == file_path for t in targets):
+                    targets.insert(0, (file_path, [], "Ausbildungsplätze", True))
+                logger.info("Moved %d direct-employment rows from %s to %s",
+                            len(moved_rows), file_path.name, emp_path.name)
+        except Exception as split_err:
+            logger.warning("Could not separate employment rows in %s: %s", file_path.name, split_err)
+
+    for target_path, target_rows, sheet_name, with_unconfirmed in targets:
+        rows_to_write = list(target_rows)
+        is_canonical = bool(catalog_entry) or target_path.name.startswith("stellen_")
+        if is_canonical and not target_path.exists():
+            rows_to_write = _merge_records_by_email([], rows_to_write)  # moved + new rows overlap
+        if is_canonical and target_path.exists():
+            try:
+                existing_rows = _load_spreadsheet_records(target_path)
+                if catalog_entry and target_path == file_path:
+                    existing_rows, _ = _split_rows_by_vacancy_type(
+                        [normalize_job_opportunity_row(r) for r in existing_rows]
+                    )
+                rows_to_write = _merge_records_by_email(existing_rows, rows_to_write)
+            except Exception as merge_err:
+                logger.warning("Could not merge existing canonical export %s: %s", target_path.name, merge_err)
+        df_confirmed = _build_excel_export_dataframe(rows_to_write)
+        extra = []
+        if with_unconfirmed and unconfirmed_frame is not None:
+            extra.append(("Unbestätigte Betriebe (Maps)", unconfirmed_frame))
+        _write_quality_workbook(target_path, df_confirmed, sheet_name=sheet_name, extra_sheets=extra)
+
+    _invalidate_export_files_cache()
+    return primary_path
 
 
 def _run_parallel_scrape_task(
@@ -7806,6 +7939,8 @@ def parallel_use_for_anschreiben(job_id: str, task_id: str):
 
     with status_lock:
         auto_extraction_status["jobs"] = prepared_jobs
+        auto_extraction_status["search_run_id"] = job.get("search_run_id")
+        auto_extraction_status["keyword"] = job.get("keyword", "")
         auto_extraction_status["total_jobs"] = len(prepared_jobs)
         auto_extraction_status["current_index"] = len(prepared_jobs)
         auto_extraction_status["emails_found"] = len(prepared_jobs)
@@ -7831,1048 +7966,39 @@ def _fetch_combined_jobs(
     search_scope: str = "both",
     auto_categories: bool = True,
     custom_categories: Optional[Union[List[str], str]] = None,
+    gmaps_concurrency: Optional[int] = None,
+    gmaps_depth: int = 1,
+    resume_checkpoint_id: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+    linkedin_results_wanted: Optional[int] = None,
+    linkedin_fetch_description: bool = True,
+    linkedin_crawl_emails: bool = False,  # contact extraction runs separately (Auto-Extract)
 ) -> Union[List[Dict], Tuple[List[Dict], Dict[str, Any]]]:
-    """Fetches jobs from enabled scrapers with real-time multi-portal instrumentation and audit metrics."""
-    from scraper.search_filter_engine import (
-        filter_and_deduplicate_jobs,
-        filter_and_deduplicate_jobs_with_audit,
-    )
+    """Delegate unified search execution to services.search_engine._fetch_combined_jobs."""
+    from services.search_engine import _fetch_combined_jobs as _engine_fetch_combined_jobs
 
-    # 0. Intelligent Profession Classification & Geographic Target Resolution
-    prof_info = profession_intelligence.classify_profession(keyword)
-    search_cache["profession_intelligence"] = prof_info
-    norm_keyword = prof_info.get("normalized_profession") or keyword
-
-    geo_plan = geographic_batching.resolve_targets(location, max_hubs=3)
-    search_cache["geographic_coverage"] = geo_plan
-
-    mode_clean = str(mode or "ausbildung").strip().lower()
-    if mode_clean not in {"ausbildung", "arbeit"}:
-        mode_clean = "ausbildung"
-
-    radius_val: Optional[int] = None
-    if radius:
-        try:
-            radius_val = int(str(radius).strip())
-        except (ValueError, TypeError):
-            radius_val = None
-
-    source_clean = str(source or "all").lower().strip()
-    is_all = source_clean in {"all", "all_with_maps", "all_sources"}
-    has_portals = is_all or source_clean in {"job_portals", "jobboersen", "jobbörsen", "portals"}
-    has_gmaps = is_all or source_clean in {"google_maps", "google-maps", "maps"}
-
-    # Scraper Monitoring Dashboard Tracker (thread-safe; portals run concurrently)
-    import copy as _copy
-    import re as _re
-    from concurrent.futures import wait as _futures_wait
-
-    try:
-        _portal_soft_timeout = max(10, int(os.environ.get("PORTAL_SOFT_TIMEOUT_SECONDS", "45")))
-    except (TypeError, ValueError):
-        _portal_soft_timeout = 45
-    try:
-        _portal_hard_timeout = max(_portal_soft_timeout + 5, int(os.environ.get("PORTAL_TIMEOUT_SECONDS", "150")))
-    except (TypeError, ValueError):
-        _portal_hard_timeout = 150
-    # Google Maps crawls many company websites, so it gets a larger budget.
-    _portal_timeouts = {
-        "google_maps": (_portal_soft_timeout * 2, int(_portal_hard_timeout * 1.6)),
-    }
-
-    _secret_re = _re.compile(
-        r"(?i)((?:api[_-]?key|access[_-]?token|token|secret|password|passwd|key|auth)=)([^&\s'\"]+)"
-    )
-
-    def _redact(text: Any) -> str:
-        """Strips credentials/tokens from any text that ends up in monitoring logs."""
-        return _secret_re.sub(r"\1***", str(text or ""))
-
-    state_lock = threading.RLock()
-
-    class _ScraperMonitoringTracker:
-        TERMINAL_STATES = {"completed", "failed", "timeout", "skipped"}
-
-        def __init__(self):
-            self.lock = threading.RLock()
-            self.start_time = time.time()
-            self.log_counter = 0
-            portal_defs = [
-                ("arbeitsagentur", "Arbeitsagentur", "https://rest.arbeitsagentur.de/opensearch/anti-robot/jobs"),
-                ("ausbildung_de", "Ausbildung.de", "https://www.ausbildung.de/suche/"),
-                ("azubiyo", "Azubiyo", "https://www.azubiyo.de/ausbildungsplaetze/"),
-                ("aubi_plus", "AUBI-plus", "https://www.aubi-plus.de/suchmaschine/"),
-                ("ihk", "IHK Lehrstellenbörse", "https://www.lehrstellen-boerse.de/"),
-                ("google_maps", "Google Maps", "https://overpass-api.de/api/interpreter"),
-            ]
-            self.portals = {}
-            for key, name, url in portal_defs:
-                soft, hard = _portal_timeouts.get(key, (_portal_soft_timeout, _portal_hard_timeout))
-                self.portals[key] = {
-                    "key": key,
-                    "name": name,
-                    "url": url,
-                    "state": "pending",
-                    # `status` mirrors `state` for older frontends that read p.status
-                    "status": "pending",
-                    "scanned": 0,
-                    "accepted": 0,
-                    "rejected": 0,
-                    "duplicates": 0,
-                    "errors": 0,
-                    "duration_ms": 0,
-                    "elapsed_ms": 0,
-                    "slow": False,
-                    "soft_timeout_s": soft,
-                    "timeout_s": hard,
-                    "current_task": "Queued in pipeline",
-                    "rejection_reasons": {},
-                    "discovered_items": [],
-                }
-            self.google_maps_metrics = {
-                "city": location or "Deutschland (Bundesweit)",
-                "category": keyword,
-                "companies_found": 0,
-                "websites_visited": 0,
-                "emails_extracted": 0,
-                "verified_vacancies": 0,
-                "potential_employers": 0,
-                "regions_scanned": 0,
-                "regions_total": 16,
-                "current_region": "-",
-                "municipalities_covered": 0,
-                "failed_regions": 0,
-                "deferred_regions": 0,
-                "resume_status": "idle",
-                "is_completed": False,
-            }
-            self.workers = {
-                "active": 0,
-                "running": 0,
-                "active_names": [],
-                "queued": 6,
-                "completed": 0,
-                "failed": 0,
-                "timed_out": 0,
-                "total": 6,
-                "finished": 0,
-                "parallel": True,
-            }
-            self.all_logs = []
-            self.new_logs_buffer = []
-            self.recent_items = []
-            self._items_cursor = 0
-            self._totals_cache = (-1, 0)
-
-        # ---- state helpers -------------------------------------------------
-        def _set_state(self, p, state):
-            p["state"] = state
-            p["status"] = state
-
-        def is_abandoned(self, portal_key):
-            with self.lock:
-                p = self.portals.get(portal_key)
-                return bool(p and p["state"] in ("timeout", "skipped"))
-
-        def set_skipped(self, active_keys):
-            with self.lock:
-                for k, p in self.portals.items():
-                    if k not in active_keys:
-                        self._set_state(p, "skipped")
-                        p["current_task"] = "Skipped (not selected in search source)"
-                self._update_workers()
-
-        def _update_workers(self):
-            states = [p["state"] for p in self.portals.values()]
-            running = [p["name"] for p in self.portals.values() if p["state"] == "running"]
-            self.workers["queued"] = states.count("pending")
-            self.workers["completed"] = states.count("completed")
-            self.workers["failed"] = states.count("failed") + states.count("timeout")
-            self.workers["timed_out"] = states.count("timeout")
-            self.workers["running"] = len(running)
-            self.workers["active"] = len(running)
-            self.workers["active_names"] = running
-            self.workers["total"] = sum(1 for s in states if s != "skipped")
-            self.workers["finished"] = self.workers["completed"] + self.workers["failed"]
-
-        def compute_percent(self):
-            total = self.workers.get("total") or 0
-            if total <= 0:
-                return 100
-            return int(5 + 90 * (self.workers.get("finished", 0) / total))
-
-        def all_finished(self):
-            with self.lock:
-                return all(p["state"] in self.TERMINAL_STATES for p in self.portals.values())
-
-        # ---- logging -------------------------------------------------------
-        def log(self, portal_key, level, message, url=None, task=None, item=None, rejection_reason=None):
-            with self.lock:
-                self.log_counter += 1
-                p_name = self.portals.get(portal_key, {}).get("name", str(portal_key).capitalize())
-                clean_item = None
-                if item and isinstance(item, dict):
-                    clean_item = {
-                        "title": item.get("title") or item.get("name") or "Position",
-                        "company": item.get("company") or item.get("name") or "Unternehmen",
-                        "location": item.get("location") or item.get("city") or "",
-                        "url": _redact(item.get("apply_url") or item.get("url") or item.get("website") or ""),
-                        "source": item.get("source") or p_name,
-                        "status": "rejected" if rejection_reason else "accepted",
-                        "rejection_reason": rejection_reason,
-                        "application_method": item.get("application_method") or item.get("bewerbung_art") or ("email" if item.get("email") else "portal"),
-                        "email": item.get("email") or "",
-                    }
-
-                entry = {
-                    "id": self.log_counter,
-                    "timestamp": datetime.now().strftime("%H:%M:%S"),
-                    "portal": portal_key,
-                    "portal_name": p_name,
-                    "level": level,
-                    "message": _redact(message),
-                    "url": _redact(url) if url else None,
-                    "task": _redact(task) if task else None,
-                    "rejection_reason": _redact(rejection_reason) if rejection_reason else None,
-                    "item": clean_item,
-                }
-                self.all_logs.append(entry)
-                self.new_logs_buffer.append(entry)
-                if len(self.all_logs) > 500:
-                    self.all_logs = self.all_logs[-500:]
-                if len(self.new_logs_buffer) > 300:
-                    self.new_logs_buffer = self.new_logs_buffer[-300:]
-
-        # ---- lifecycle -----------------------------------------------------
-        def start_portal(self, portal_key, task, url=None, **_legacy):
-            with self.lock:
-                p = self.portals.get(portal_key)
-                if not p:
-                    return
-                self._set_state(p, "running")
-                p["start_time"] = time.time()
-                p["current_task"] = task
-                if url:
-                    p["url"] = url
-                self._update_workers()
-                self.log(portal_key, "info", task, url=url, task=task)
-            self.emit_progress(portal_key, task, status="running")
-
-        def set_task(self, portal_key, task, scanned=None, url=None, level="info"):
-            with self.lock:
-                p = self.portals.get(portal_key)
-                if not p or p["state"] != "running":
-                    return
-                p["current_task"] = task
-                if scanned is not None:
-                    p["scanned"] = int(scanned)
-                self.log(portal_key, level, task, url=url, task=task)
-            self.emit_progress(portal_key, task, status="running")
-
-        def finish_portal(
-            self,
-            portal_key,
-            stage_desc,
-            source_valid=0,
-            source_raw=0,
-            discovered_jobs=None,
-            audit_exclusions=None,
-            error=None,
-            cross_duplicates=0,
-            **_legacy,
-        ):
-            with self.lock:
-                p = self.portals.get(portal_key)
-                if not p or p["state"] in ("timeout", "skipped"):
-                    # Late result from a portal that was already abandoned after its timeout.
-                    if p is not None and p["state"] == "timeout":
-                        self.log(portal_key, "warning", f"Late response ignored (portal exceeded {p['timeout_s']}s timeout)")
-                    return
-
-                if error:
-                    self._set_state(p, "failed")
-                    p["errors"] += 1
-                    p["current_task"] = f"Failed: {_redact(error)}"
-                    self.log(portal_key, "error", f"Scraper execution failed: {error}")
-                    status = "source_error"
-                else:
-                    self._set_state(p, "completed")
-                    p["scanned"] = source_raw
-                    p["accepted"] = source_valid
-                    p["rejected"] = max(0, source_raw - source_valid)
-                    p["duplicates"] += int(cross_duplicates or 0)
-                    p["current_task"] = f"Completed ({source_valid} verified of {source_raw} scanned)"
-                    status = "source_done"
-
-                    if audit_exclusions:
-                        for ex in audit_exclusions:
-                            stg = ex.get("stage") or "other"
-                            p["rejection_reasons"][stg] = p["rejection_reasons"].get(stg, 0) + 1
-                            if ex.get("stage") == "duplicate":
-                                p["duplicates"] += 1
-                            self.log(
-                                portal_key,
-                                "rejected",
-                                f"Excluded: '{ex.get('title')}' at '{ex.get('company')}' — {ex.get('reason')}",
-                                item=ex,
-                                rejection_reason=ex.get("reason"),
-                            )
-
-                    if discovered_jobs:
-                        for j in discovered_jobs[:25]:
-                            clean = {
-                                "title": j.get("title") or j.get("name") or "Position",
-                                "company": j.get("company") or j.get("name") or "Unternehmen",
-                                "location": j.get("location") or j.get("city") or "",
-                                "url": _redact(j.get("apply_url") or j.get("url") or j.get("website") or ""),
-                                "source": j.get("source") or p["name"],
-                                "portal": portal_key,
-                                "status": "accepted",
-                                "application_method": j.get("application_method") or j.get("bewerbung_art") or ("email" if j.get("email") else "portal"),
-                                "email": j.get("email") or "",
-                                "has_form": bool(j.get("has_form")),
-                            }
-                            p["discovered_items"].append(clean)
-                            self.recent_items.append(clean)
-                            self.log(
-                                portal_key,
-                                "success",
-                                f"Discovered matching position: '{clean['title']}' at '{clean['company']}' ({clean['location']})",
-                                item=clean,
-                            )
-
-                if "start_time" in p:
-                    p["duration_ms"] = int((time.time() - p["start_time"]) * 1000)
-                    p["elapsed_ms"] = p["duration_ms"]
-                if p["slow"] and not error:
-                    p["slow"] = False
-
-                self._update_workers()
-                self.log(
-                    portal_key,
-                    "success" if not error else "error",
-                    f"{p['name']} finished in {p['duration_ms'] / 1000:.1f}s — "
-                    f"{self.workers['finished']}/{self.workers['total']} portals done",
-                )
-
-            self.emit_progress(
-                portal_key,
-                stage_desc,
-                finished_source=portal_key,
-                source_count=source_valid,
-                source_raw_count=source_raw,
-                status=status,
-            )
-
-        def check_timeouts(self):
-            """Flags slow portals and abandons portals that exceeded their hard timeout."""
-            timed_out = []
-            now = time.time()
-            with self.lock:
-                for key, p in self.portals.items():
-                    if p["state"] != "running" or "start_time" not in p:
-                        continue
-                    elapsed = now - p["start_time"]
-                    p["elapsed_ms"] = int(elapsed * 1000)
-                    if elapsed >= p["timeout_s"]:
-                        self._set_state(p, "timeout")
-                        p["errors"] += 1
-                        p["slow"] = True
-                        p["duration_ms"] = p["elapsed_ms"]
-                        p["current_task"] = f"Timed out after {int(elapsed)}s — portal unresponsive, skipped"
-                        self.log(key, "error", f"{p['name']} did not respond within {p['timeout_s']}s; continuing without it")
-                        timed_out.append(key)
-                    elif elapsed >= p["soft_timeout_s"] and not p["slow"]:
-                        p["slow"] = True
-                        self.log(key, "warning", f"{p['name']} is slow: still running after {int(elapsed)}s (timeout at {p['timeout_s']}s)")
-                if timed_out:
-                    self._update_workers()
-            return timed_out
-
-        def _current_totals(self):
-            """Global (cross-portal, deduplicated) accepted/raw counts."""
-            with state_lock:
-                snapshot = list(jobs)
-            if not snapshot:
-                return 0, 0
-            if self._totals_cache[0] == len(snapshot):
-                return self._totals_cache[1], len(snapshot)
-            try:
-                valid_now = filter_and_deduplicate_jobs(
-                    snapshot,
-                    keyword=keyword,
-                    location=location,
-                    published_since_days=published_since_days,
-                    mode=mode_clean,
-                )
-                valid_count = len(valid_now)
-            except Exception as err:  # pragma: no cover - defensive
-                logger.debug("live totals calculation failed: %s", err)
-                valid_count = self._totals_cache[1]
-            self._totals_cache = (len(snapshot), valid_count)
-            return valid_count, len(snapshot)
-
-        def emit_progress(
-            self,
-            source,
-            stage,
-            percent=None,
-            found=None,
-            raw_found=None,
-            finished_source=None,
-            source_count=None,
-            source_raw_count=None,
-            status="running",
-            audit=None,
-        ):
-            if not callable(progress_callback):
-                return
-
-            if found is None or raw_found is None:
-                live_found, live_raw = self._current_totals()
-                found = live_found if found is None else found
-                raw_found = live_raw if raw_found is None else raw_found
-
-            with self.lock:
-                now = time.time()
-                for p in self.portals.values():
-                    if p["state"] == "running" and "start_time" in p:
-                        p["elapsed_ms"] = int((now - p["start_time"]) * 1000)
-                if percent is None:
-                    percent = self.compute_percent()
-
-                total_scanned = sum(p["scanned"] for p in self.portals.values())
-                total_rejected = sum(p["rejected"] for p in self.portals.values())
-                total_duplicates = sum(p["duplicates"] for p in self.portals.values())
-                total_errors = sum(p["errors"] for p in self.portals.values())
-                running_names = list(self.workers.get("active_names") or [])
-
-                new_items = self.recent_items[self._items_cursor:]
-                self._items_cursor = len(self.recent_items)
-
-                data = {
-                    "source": source,
-                    "stage": _redact(stage),
-                    "percent": percent,
-                    "found": found,
-                    "raw_found": raw_found,
-                    "finished_source": finished_source,
-                    "source_count": source_count,
-                    "source_raw_count": source_raw_count,
-                    "status": status,
-                    "audit": audit,
-                    "portals": _copy.deepcopy(self.portals),
-                    "live_metrics": {
-                        # `scanned` kept for compatibility; `raw_scanned` is what the dashboard reads
-                        "scanned": max(total_scanned, raw_found or 0),
-                        "raw_scanned": max(total_scanned, raw_found or 0),
-                        "accepted": found or 0,
-                        "rejected": total_rejected,
-                        "duplicates": total_duplicates,
-                        "errors": total_errors,
-                        "execution_time_seconds": round(now - self.start_time, 2),
-                        "active_portal": ", ".join(running_names) if running_names else ("Done" if status == "complete" else "—"),
-                    },
-                    "google_maps_metrics": dict(self.google_maps_metrics),
-                    "workers": _copy.deepcopy(self.workers),
-                    "new_logs": list(self.new_logs_buffer),
-                    # Only items discovered since the previous event (frontend appends them)
-                    "recent_items": list(new_items[-50:]),
-                    "elapsed_seconds": round(now - self.start_time, 1),
-                }
-                self.new_logs_buffer.clear()
-            try:
-                progress_callback(data)
-            except Exception as e:
-                logger.debug("progress_callback error: %s", e)
-
-    tracker = _ScraperMonitoringTracker()
-
-    active_keys = []
-    if has_portals or source_clean in {"arbeitsagentur", "arbeitsagentur.de"}:
-        active_keys.append("arbeitsagentur")
-    if has_portals or source_clean in {"ausbildung_de", "ausbildung.de"}:
-        active_keys.append("ausbildung_de")
-    if has_portals or source_clean in {"azubiyo", "azubiyo.de"}:
-        active_keys.append("azubiyo")
-    if has_portals or source_clean in {"aubi_plus", "aubi-plus", "aubi_plus.de"}:
-        active_keys.append("aubi_plus")
-    if has_portals or source_clean in {"ihk", "ihk.de", "ihk_lehrstellenboerse"}:
-        active_keys.append("ihk")
-    if has_gmaps:
-        active_keys.append("google_maps")
-
-    tracker.set_skipped(active_keys)
-
-    jobs: List[Dict] = []
-    seen_refs = set()
-
-    def _merge_portal_jobs(portal_key, new_jobs, default_source, ref_fn):
-        """Thread-safely merges a portal's raw jobs into the shared list; returns cross-portal duplicates."""
-        dup = 0
-        with state_lock:
-            if tracker.is_abandoned(portal_key):
-                return 0
-            for j in new_jobs:
-                j.setdefault("source", default_source)
-                ref = ref_fn(j)
-                if ref and ref not in seen_refs:
-                    seen_refs.add(ref)
-                    jobs.append(j)
-                elif ref:
-                    dup += 1
-        return dup
-
-    def _simple_ref(j):
-        return j.get("reference") or j.get("url")
-
-    def _aa_ref(j):
-        return j.get("reference") or j.get("url") or j.get("apply_url") or j.get("refnr") or f"{j.get('company')}_{j.get('title')}"
-
-    def _run_standard_portal(portal_key, label, start_task, url, fetch_fn, default_source, ref_fn):
-        tracker.start_portal(portal_key, start_task, url=url)
-        try:
-            portal_jobs = list(fetch_fn() or [])
-            tracker.set_task(
-                portal_key,
-                f"{label}: received {len(portal_jobs)} listings — validating relevance, location & dates...",
-                scanned=len(portal_jobs),
-            )
-            valid_jobs, p_audit = filter_and_deduplicate_jobs_with_audit(
-                portal_jobs,
-                keyword=keyword,
-                location=location,
-                published_since_days=published_since_days,
-                mode=mode_clean,
-            )
-            dup = _merge_portal_jobs(portal_key, portal_jobs, default_source, ref_fn)
-            tracker.finish_portal(
-                portal_key,
-                f"{label}: {len(portal_jobs)} scanned ({len(valid_jobs)} matching positions)",
-                source_valid=len(valid_jobs),
-                source_raw=len(portal_jobs),
-                discovered_jobs=valid_jobs,
-                audit_exclusions=(p_audit or {}).get("exclusions", []),
-                cross_duplicates=dup,
-            )
-        except Exception as exc:
-            logger.warning("%s search failed: %s", label, exc)
-            tracker.finish_portal(portal_key, f"{label} failed: {exc}", error=exc)
-
-    portal_runners = []
-
-    # 1. Arbeitsagentur
-    if "arbeitsagentur" in active_keys:
-        aa_label = "Live Jobs" if mode_clean == "arbeit" else "Vocational / Apprenticeships"
-        aa_limit = max_jobs if not is_all and not has_portals else max(15, max_jobs // 2)
-        aa_angebotsart = 1 if mode_clean == "arbeit" else 4
-
-        def _fetch_aa():
-            return EnhancedJobScraper().fetch_all_jobs(
-                keyword,
-                location,
-                max_jobs=aa_limit,
-                published_since_days=published_since_days,
-                angebotsart=aa_angebotsart,
-                umkreis=radius_val,
-            )
-
-        portal_runners.append(("arbeitsagentur", lambda: _run_standard_portal(
-            "arbeitsagentur", "Arbeitsagentur",
-            f"Arbeitsagentur ({aa_label}): Fetching official live vacancies...",
-            "https://rest.arbeitsagentur.de/opensearch/anti-robot/jobs",
-            _fetch_aa, "Arbeitsagentur", _aa_ref,
-        )))
-
-    # 2. Ausbildung.de
-    if "ausbildung_de" in active_keys:
-        adb_limit = max_jobs if not is_all and not has_portals else max(15, max_jobs // 3)
-        portal_runners.append(("ausbildung_de", lambda: _run_standard_portal(
-            "ausbildung_de", "Ausbildung.de",
-            "Ausbildung.de: Crawling apprenticeship listings...",
-            "https://www.ausbildung.de/suche/",
-            lambda: AusbildungDeScraper().fetch_jobs(
-                keyword=keyword, location=location, max_jobs=adb_limit, published_since_days=published_since_days,
-            ),
-            "ausbildung.de", _simple_ref,
-        )))
-
-    # 3. Azubiyo.de
-    if "azubiyo" in active_keys:
-        az_limit = max_jobs if not is_all and not has_portals else max(12, max_jobs // 4)
-        portal_runners.append(("azubiyo", lambda: _run_standard_portal(
-            "azubiyo", "Azubiyo",
-            "Azubiyo: Querying vocational listings...",
-            "https://www.azubiyo.de/ausbildungsplaetze/",
-            lambda: AzubiyoScraper().fetch_jobs(keyword=keyword, location=location, max_jobs=az_limit),
-            "azubiyo.de", _simple_ref,
-        )))
-
-    # 4. AUBI-plus
-    if "aubi_plus" in active_keys:
-        aubi_limit = max_jobs if not is_all and not has_portals else max(12, max_jobs // 4)
-        portal_runners.append(("aubi_plus", lambda: _run_standard_portal(
-            "aubi_plus", "AUBI-plus",
-            "AUBI-plus: Checking vocational database...",
-            "https://www.aubi-plus.de/suchmaschine/",
-            lambda: AubiPlusScraper().fetch_jobs(keyword=keyword, location=location, max_jobs=aubi_limit),
-            "aubi-plus.de", _simple_ref,
-        )))
-
-    # 5. IHK Lehrstellenbörse
-    if "ihk" in active_keys:
-        ihk_limit = max_jobs if not is_all and not has_portals else max(12, max_jobs // 4)
-        portal_runners.append(("ihk", lambda: _run_standard_portal(
-            "ihk", "IHK",
-            "IHK Lehrstellenbörse: Querying Chamber of Commerce registry...",
-            "https://www.lehrstellen-boerse.de/",
-            lambda: IhkScraper().fetch_jobs(keyword=keyword, location=location, max_jobs=ihk_limit),
-            "ihk.de", _simple_ref,
-        )))
-
-    # 6. Google Maps (when selected explicitly or as part of all sources)
-    def _run_google_maps():
-        gmaps_label = "Local Employers & Websites" if mode_clean == "arbeit" else "Local Training Companies & Career Websites"
-        tracker.start_portal(
-            "google_maps",
-            f"Google Maps ({gmaps_label}): Initiating nationwide discovery across cities & rural areas...",
-            url="https://overpass-api.de/api/interpreter",
-        )
-        try:
-            from scraper.google_maps_ausbildung_verifier import GoogleMapsAusbildungVerifier
-            from scraper.overpass_scraper import OverpassBusinessScraper
-            from services.geographic_batching import geographic_batching
-            from services.geographic_checkpoint_manager import geographic_checkpoint_manager
-
-            unconfirmed_maps_companies = []
-            gm = tracker.google_maps_metrics
-
-            # 1. Determine target employer categories
-            parsed_custom_cats = []
-            if custom_categories:
-                if isinstance(custom_categories, list):
-                    parsed_custom_cats = [str(c).strip() for c in custom_categories if str(c).strip()]
-                elif isinstance(custom_categories, str):
-                    parsed_custom_cats = [c.strip() for c in custom_categories.split(",") if c.strip()]
-
-            if parsed_custom_cats:
-                categories_to_query = parsed_custom_cats
-            elif auto_categories and prof_info.get("employer_categories"):
-                categories_to_query = [
-                    cat.get("search_term") or cat.get("category")
-                    for cat in prof_info.get("employer_categories", [])
-                ]
-            else:
-                categories_to_query = [keyword]
-            categories_to_query = [c for c in categories_to_query if c] or [keyword]
-
-            from services.profession_intelligence import profession_intelligence
-            resolution = profession_intelligence.resolve_osm_tags_for_categories(
-                categories_to_query, profession_context=prof_info
-            )
-            resolved_osm_tags = resolution.get("resolved_tags", [])
-            unresolved_cats = resolution.get("unresolved_categories", [])
-
-            # 2. Comprehensive Geographic Coverage Plan (All 16 Bundesländer, cities & rural municipalities)
-            is_nationwide = geographic_batching.is_nationwide_query(location)
-            geo_plan = geographic_batching.get_nationwide_coverage_plan(location=location)
-            planned_regions = geo_plan.get("regions", [])
-
-            with tracker.lock:
-                gm["city"] = location or "Deutschland (Bundesweit)"
-                gm["category"] = categories_to_query[0] if categories_to_query else keyword
-                gm["regions_total"] = len(planned_regions)
-                gm["regions_scanned"] = 0
-                gm["municipalities_covered"] = 0
-                gm["resume_status"] = "active"
-                gm["is_completed"] = False
-
-            tracker.log(
-                "google_maps",
-                "info",
-                f"Google Maps AI: Starting {'nationwide discovery across ' + str(len(planned_regions)) + ' regions' if is_nationwide else 'localized search in ' + location} for '{norm_keyword}' ({len(resolved_osm_tags)} OSM tags).",
-            )
-            if unresolved_cats:
-                tracker.log(
-                    "google_maps",
-                    "warning",
-                    f"Google Maps AI: Categories without specific OSM tag mapping (omitted from query): {', '.join(unresolved_cats)}",
-                )
-
-            # Persistent Checkpoint
-            search_checkpoint_id = f"gmaps_search_{int(time.time())}"
-            geographic_checkpoint_manager.create_checkpoint(
-                search_id=search_checkpoint_id,
-                profession=norm_keyword,
-                categories=categories_to_query,
-                regions=planned_regions,
-                resolved_osm_tags=resolved_osm_tags,
-                scope=geo_plan.get("scope", "nationwide"),
-                location=location,
-            )
-
-            overpass_scraper = OverpassBusinessScraper()
-            discovered_raw = []
-            seen_biz_keys = set()
-            max_per_region = 30 if is_nationwide else 60
-            max_nationwide_budget = 300 if is_nationwide else 100
-
-            # 3. Phase 1: Geographic Discovery Loop across Regions & Municipalities (Zero 15-business cap!)
-            for reg in planned_regions:
-                if tracker.is_abandoned("google_maps"):
-                    break
-                if len(discovered_raw) >= max_nationwide_budget:
-                    tracker.log("google_maps", "info", f"Nationwide discovery budget reached ({len(discovered_raw)} companies).")
-                    break
-
-                r_id = reg.get("region_id") or "REGION"
-                r_name = reg.get("name") or r_id
-                bbox = reg.get("bbox")
-                target_cities = reg.get("target_cities") or reg.get("major_cities") or []
-
-                with tracker.lock:
-                    gm["current_region"] = r_name
-                    gm["city"] = r_name
-                tracker.set_task(
-                    "google_maps",
-                    f"Overpass: scanning '{r_name}' ({len(categories_to_query)} categories, cities & rural districts)...",
-                    url="https://overpass-api.de/api/interpreter",
-                )
-
-                batch = []
-                # Strategy A: BBox Query (Covers Großstädte, Mittelstädte, Kleinstädte & Dörfer in one spatial slice)
-                if bbox:
-                    try:
-                        batch = overpass_scraper.search_businesses_bbox(
-                            bbox=bbox,
-                            osm_tags=resolved_osm_tags,
-                            categories=categories_to_query,
-                            limit=max_per_region,
-                            default_city=r_name,
-                            profession_context=norm_keyword,
-                        ) or []
-                    except Exception as b_err:
-                        tracker.log("google_maps", "warning", f"BBox query for '{r_name}' failed: {b_err}")
-                        batch = []
-
-                # Strategy B: Municipal sampling across cities, small towns, and rural municipalities if bbox empty
-                if not batch and target_cities:
-                    for t_city in target_cities[:3]:
-                        if tracker.is_abandoned("google_maps"):
-                            break
-                        try:
-                            c_batch = overpass_scraper.search_businesses(
-                                city=t_city,
-                                category=categories_to_query[0] if categories_to_query else "handwerk",
-                                categories=categories_to_query,
-                                osm_tags=resolved_osm_tags,
-                                limit=max(10, max_per_region // 2),
-                                profession_context=norm_keyword,
-                            ) or []
-                            batch.extend(c_batch)
-                        except Exception as c_err:
-                            tracker.log("google_maps", "warning", f"Overpass query for '{t_city}' ({r_name}) failed: {c_err}")
-
-                # Deduplicate and register newly discovered businesses
-                new_in_reg = []
-                for b in batch:
-                    b_key = (
-                        (b.get("name") or "").lower().strip(),
-                        (b.get("website") or b.get("street") or b.get("city") or "").lower().strip(),
-                    )
-                    if b_key not in seen_biz_keys:
-                        seen_biz_keys.add(b_key)
-                        b["target_category"] = categories_to_query[0]
-                        b["region_id"] = r_id
-                        b["region_name"] = r_name
-                        discovered_raw.append(b)
-                        new_in_reg.append(b)
-
-                with tracker.lock:
-                    gm["companies_found"] = len(discovered_raw)
-                    gm["regions_scanned"] += 1
-                    distinct_mun = {b.get("city") for b in discovered_raw if b.get("city")}
-                    gm["municipalities_covered"] = len(distinct_mun)
-
-                # Persist checkpoint to disk
-                geographic_checkpoint_manager.update_region_progress(
-                    search_id=search_checkpoint_id,
-                    region_id=r_id,
-                    status="scanned",
-                    discovered_batch=new_in_reg,
-                )
-
-                tracker.log(
-                    "google_maps",
-                    "info",
-                    f"Overpass discovery in '{r_name}' returned {len(batch)} businesses ({len(discovered_raw)} total across Germany, {len(distinct_mun)} municipalities)",
-                    url="https://overpass-api.de/api/interpreter",
-                )
-
-            if not discovered_raw and not tracker.is_abandoned("google_maps"):
-                city_query = location or "Berlin"
-                discovered_raw = overpass_scraper.search_businesses(city=city_query, category=keyword, limit=15) or []
-                with tracker.lock:
-                    gm["companies_found"] = len(discovered_raw)
-
-            # 4. Phase 2: Separate Verification Queue
-            tracker.set_task(
-                "google_maps",
-                f"Verifying {len(discovered_raw)} discovered businesses & career websites (6 parallel workers)...",
-                scanned=len(discovered_raw),
-            )
-
-            _verifier_local = threading.local()
-
-            def _get_verifier():
-                v = getattr(_verifier_local, "v", None)
-                if v is None:
-                    v = GoogleMapsAusbildungVerifier()
-                    _verifier_local.v = v
-                return v
-
-            def _verify(biz):
-                if tracker.is_abandoned("google_maps"):
-                    return None
-                with tracker.lock:
-                    gm["websites_visited"] += 1
-                tracker.log(
-                    "google_maps",
-                    "info",
-                    f"Inspecting {'company website' if mode_clean == 'arbeit' else 'training opportunities'}: {biz.get('name')} ({biz.get('website') or 'No site'})...",
-                    url=biz.get("website"),
-                )
-                try:
-                    if mode_clean == "arbeit":
-                        return _get_verifier().verify_business_for_arbeit(biz, profession_keyword=norm_keyword)
-                    return _get_verifier().verify_business(biz, profession_keyword=norm_keyword, deep_form_discovery=False)
-                except Exception as err:
-                    tracker.log("google_maps", "error", f"Website check failed for {biz.get('name')}: {err}", url=biz.get("website"))
-                    return None
-
-            verified_count = 0
-            search_scope_clean = str(search_scope or "both").lower().strip()
-            discovered_maps_jobs = []
-            dup = 0
-
-            # Register businesses without websites immediately as POTENTIAL_EMPLOYER (preserving small town initiative targets)
-            for biz in discovered_raw:
-                if not biz.get("website"):
-                    biz["opportunity_type"] = "POTENTIAL_EMPLOYER"
-                    biz["is_potential_employer"] = True
-                    ref = biz.get("name") or f"gmaps_{abs(hash(biz.get('name', '')))}"
-                    with state_lock:
-                        if ref not in seen_refs:
-                            seen_refs.add(ref)
-                            jobs.append(biz)
-                            discovered_maps_jobs.append(biz)
-                            verified_count += 1
-                    with tracker.lock:
-                        gm["potential_employers"] += 1
-
-            # Process businesses with websites concurrently in verification queue
-            from concurrent.futures import as_completed
-            businesses_to_verify = [b for b in discovered_raw if b.get("website")]
-            with ThreadPoolExecutor(max_workers=6, thread_name_prefix="gmaps-verify") as v_pool:
-                futures = {v_pool.submit(_verify, biz): biz for biz in businesses_to_verify[:60]}
-                for fut in as_completed(futures):
-                    if tracker.is_abandoned("google_maps"):
-                        for f in futures:
-                            f.cancel()
-                        break
-                    try:
-                        verified_biz = fut.result()
-                    except Exception as err:
-                        logger.debug("Verification task failed: %s", err)
-                        continue
-
-                    if not verified_biz:
-                        continue
-
-                    if verified_biz.get("email"):
-                        with tracker.lock:
-                            gm["emails_extracted"] += 1
-                        tracker.log(
-                            "google_maps",
-                            "success",
-                            f"Extracted email '{verified_biz.get('email')}' for {verified_biz.get('name') or verified_biz.get('company')}",
-                            item=verified_biz,
-                        )
-
-                    ref = verified_biz.get("apply_url") or verified_biz.get("website") or verified_biz.get("name")
-
-                    if mode_clean == "arbeit":
-                        accept = True
-                    else:
-                        opp_type = verified_biz.get("opportunity_type") or (
-                            "VERIFIED_AUSBILDUNG" if verified_biz.get("is_verified_vacancy") else "POTENTIAL_EMPLOYER"
-                        )
-                        if verified_biz.get("is_verified_vacancy"):
-                            with tracker.lock:
-                                gm["verified_vacancies"] += 1
-                            tracker.log(
-                                "google_maps",
-                                "success",
-                                f"Confirmed verified Ausbildung: '{verified_biz.get('title')}' at '{verified_biz.get('name') or verified_biz.get('company')}'",
-                                item=verified_biz,
-                            )
-                        elif opp_type == "POTENTIAL_EMPLOYER":
-                            with tracker.lock:
-                                gm["potential_employers"] += 1
-
-                        if search_scope_clean == "verified_only":
-                            accept = opp_type == "VERIFIED_AUSBILDUNG" or bool(verified_biz.get("is_verified_vacancy"))
-                        elif search_scope_clean == "potential_only":
-                            accept = opp_type == "POTENTIAL_EMPLOYER"
-                        else:  # "both" (default)
-                            accept = opp_type in ("VERIFIED_AUSBILDUNG", "POTENTIAL_EMPLOYER") or bool(verified_biz.get("is_verified_vacancy"))
-                        if not accept:
-                            unconfirmed_maps_companies.append(verified_biz)
-                            continue
-
-                    if not accept:
-                        continue
-                    # Stream directly into shared jobs collection progressively
-                    with state_lock:
-                        if ref and ref not in seen_refs:
-                            seen_refs.add(ref)
-                            jobs.append(verified_biz)
-                            discovered_maps_jobs.append(verified_biz)
-                            verified_count += 1
-                        elif ref:
-                            dup += 1
-
-            search_cache["unconfirmed_maps_companies"] = unconfirmed_maps_companies
-
-            with tracker.lock:
-                gm["is_completed"] = True
-                gm["resume_status"] = "completed"
-
-            success_stage = (
-                f"Google Maps: {verified_count} businesses verified across {gm.get('municipalities_covered', 0)} municipalities"
-                if mode_clean == "arbeit"
-                else f"Google Maps: {verified_count} matching training companies/positions ({gm.get('municipalities_covered', 0)} municipalities)"
-            )
-            tracker.finish_portal(
-                "google_maps",
-                success_stage,
-                source_valid=verified_count,
-                source_raw=len(discovered_raw),
-                discovered_jobs=discovered_maps_jobs,
-                cross_duplicates=dup,
-            )
-        except Exception as exc:
-            logger.warning("Google Maps search failed: %s", exc)
-            tracker.finish_portal("google_maps", f"Google Maps failed: {exc}", error=exc)
-
-    if "google_maps" in active_keys:
-        portal_runners.append(("google_maps", _run_google_maps))
-
-    # Execute all selected portals concurrently, with heartbeats and per-portal timeouts.
-    if portal_runners:
-        tracker.log(
-            "all",
-            "info",
-            f"Launching {len(portal_runners)} portal workers in parallel: "
-            + ", ".join(tracker.portals[k]["name"] for k, _ in portal_runners),
-        )
-        tracker.emit_progress("all", f"Searching {len(portal_runners)} portals in parallel...", status="running")
-
-        executor = ThreadPoolExecutor(max_workers=len(portal_runners), thread_name_prefix="portal")
-        future_map = {executor.submit(fn): key for key, fn in portal_runners}
-        pending_futures = set(future_map)
-        last_heartbeat = time.time()
-        try:
-            while pending_futures:
-                done, pending_futures = _futures_wait(pending_futures, timeout=1.0)
-                for fut in done:
-                    try:
-                        fut.result()
-                    except Exception as exc:  # runners catch their own errors; this is a safety net
-                        key = future_map[fut]
-                        logger.warning("Portal worker %s crashed: %s", key, exc)
-                        tracker.finish_portal(key, f"{key} crashed: {exc}", error=exc)
-
-                if tracker.check_timeouts():
-                    pending_futures = {f for f in pending_futures if not tracker.is_abandoned(future_map[f])}
-
-                # Safety net: a worker whose portal already reached a terminal state is no longer awaited.
-                pending_futures = {
-                    f for f in pending_futures
-                    if tracker.portals[future_map[f]]["state"] not in _ScraperMonitoringTracker.TERMINAL_STATES
-                }
-
-                now = time.time()
-                if pending_futures and now - last_heartbeat >= 2.0:
-                    last_heartbeat = now
-                    with tracker.lock:
-                        running = list(tracker.workers.get("active_names") or [])
-                    hb_stage = (
-                        f"Running in parallel: {', '.join(running)}"
-                        if running
-                        else "Finalizing portal results..."
-                    )
-                    tracker.emit_progress("all", hb_stage, status="heartbeat")
-        finally:
-            # Never block on abandoned (timed-out) workers.
-            executor.shutdown(wait=False)
-
-    # Smart relevance ranking on collected jobs (after all portals have finished)
-    if "google_maps" in active_keys:
-        try:
-            from scraper.google_maps_ausbildung_verifier import GoogleMapsAusbildungVerifier
-
-            with state_lock:
-                jobs = GoogleMapsAusbildungVerifier().smart_rank_employers(list(jobs), profession=norm_keyword)
-        except Exception as rank_err:
-            logger.debug("smart ranking skipped: %s", rank_err)
-
-    with state_lock:
-        jobs = list(jobs)
-
-    # Apply shared relevance validation, location filtering, publication date filtering and deduplication
-    final_jobs, audit = filter_and_deduplicate_jobs_with_audit(
-        jobs,
+    return _engine_fetch_combined_jobs(
         keyword=keyword,
         location=location,
+        source=source,
+        mode=mode,
+        radius=radius,
+        max_jobs=max_jobs,
         published_since_days=published_since_days,
-        mode=mode_clean,
-    )
-    search_cache["last_search_audit"] = audit
-    search_cache["mode"] = mode_clean
-
-    # Store full monitoring dashboard summary in audit and search_cache
-    dashboard_summary = {
-        "portals": tracker.portals,
-        "live_metrics": {
-            "scanned": sum(p["scanned"] for p in tracker.portals.values()) or len(jobs),
-            "accepted": len(final_jobs),
-            "rejected": len(audit.get("exclusions", [])),
-            "duplicates": audit.get("exclusions_by_stage", {}).get("duplicate", 0),
-            "errors": sum(p["errors"] for p in tracker.portals.values()),
-            "execution_time_seconds": round(time.time() - tracker.start_time, 2),
-        },
-        "google_maps_metrics": tracker.google_maps_metrics,
-        "workers": tracker.workers,
-        "logs": tracker.all_logs,
-        "recent_items": tracker.recent_items,
-    }
-    audit["dashboard"] = dashboard_summary
-    search_cache["last_scraper_dashboard"] = dashboard_summary
-
-    tracker.emit_progress(
-        source="all",
-        stage=f"Search complete: {len(final_jobs)} matching positions verified (from {len(jobs)} total offers scanned)",
-        percent=100,
-        found=len(final_jobs),
-        raw_found=len(jobs),
-        audit=audit,
-        status="complete",
+        progress_callback=progress_callback,
+        return_audit=return_audit,
+        search_scope=search_scope,
+        auto_categories=auto_categories,
+        custom_categories=custom_categories,
+        gmaps_concurrency=gmaps_concurrency,
+        gmaps_depth=gmaps_depth,
+        resume_checkpoint_id=resume_checkpoint_id,
+        cancel_event=cancel_event,
+        linkedin_results_wanted=linkedin_results_wanted,
+        linkedin_fetch_description=linkedin_fetch_description,
+        linkedin_crawl_emails=linkedin_crawl_emails,
     )
 
-    if return_audit:
-        return final_jobs, audit
-    return final_jobs
 @app.route("/search", methods=["POST"])
 def search():
     keyword = request.form.get("keyword", "").strip()
@@ -8884,6 +8010,16 @@ def search():
     search_scope = request.form.get("search_scope", "both").strip().lower()
     auto_categories = request.form.get("auto_categories", "true").lower() in ("true", "1", "yes", "on")
     custom_categories = request.form.get("custom_categories", "")
+    raw_conc = request.form.get("gmaps_concurrency") or request.form.get("concurrency")
+    from services.gosom_maps_scraper import clamp_concurrency as _clamp_conc, clamp_depth as _clamp_depth
+    gmaps_concurrency = _clamp_conc(raw_conc) if raw_conc not in (None, "", "auto") else None
+    gmaps_depth = _clamp_depth(request.form.get("gmaps_depth"), default=1)
+    resume_checkpoint_id = request.form.get("resume_checkpoint_id", "").strip() or None
+    from services.linkedin_jobspy_scraper import clamp_results_wanted as _clamp_li_limit
+    raw_li_limit = request.form.get("linkedin_results_wanted")
+    linkedin_results_wanted = _clamp_li_limit(raw_li_limit) if raw_li_limit not in (None, "", "auto") else None
+    linkedin_fetch_description = request.form.get("linkedin_fetch_description", "true").lower() in ("true", "1", "yes", "on")
+    linkedin_crawl_emails = request.form.get("linkedin_crawl_emails", "false").lower() in ("true", "1", "yes", "on")
 
     try:
         fetch_res = _fetch_combined_jobs(
@@ -8898,6 +8034,12 @@ def search():
             search_scope=search_scope,
             auto_categories=auto_categories,
             custom_categories=custom_categories,
+            gmaps_concurrency=gmaps_concurrency,
+            gmaps_depth=gmaps_depth,
+            resume_checkpoint_id=resume_checkpoint_id,
+            linkedin_results_wanted=linkedin_results_wanted,
+            linkedin_fetch_description=linkedin_fetch_description,
+            linkedin_crawl_emails=linkedin_crawl_emails,
         )
         if isinstance(fetch_res, tuple) and len(fetch_res) == 2:
             jobs, audit = fetch_res
@@ -8953,6 +8095,16 @@ def api_search():
     search_scope = request.args.get("search_scope", "both").strip().lower()
     auto_categories = request.args.get("auto_categories", "true").lower() in ("true", "1", "yes", "on")
     custom_categories = request.args.get("custom_categories", "")
+    raw_conc = request.args.get("gmaps_concurrency") or request.args.get("concurrency")
+    from services.gosom_maps_scraper import clamp_concurrency as _clamp_conc, clamp_depth as _clamp_depth
+    gmaps_concurrency = _clamp_conc(raw_conc) if raw_conc not in (None, "", "auto") else None
+    gmaps_depth = _clamp_depth(request.args.get("gmaps_depth"), default=1)
+    resume_checkpoint_id = request.args.get("resume_checkpoint_id", "").strip() or None
+    from services.linkedin_jobspy_scraper import clamp_results_wanted as _clamp_li_limit
+    raw_li_limit = request.args.get("linkedin_results_wanted")
+    linkedin_results_wanted = _clamp_li_limit(raw_li_limit) if raw_li_limit not in (None, "", "auto") else None
+    linkedin_fetch_description = request.args.get("linkedin_fetch_description", "true").lower() in ("true", "1", "yes", "on")
+    linkedin_crawl_emails = request.args.get("linkedin_crawl_emails", "false").lower() in ("true", "1", "yes", "on")
 
     fetch_res = _fetch_combined_jobs(
         keyword,
@@ -8966,6 +8118,12 @@ def api_search():
         search_scope=search_scope,
         auto_categories=auto_categories,
         custom_categories=custom_categories,
+        gmaps_concurrency=gmaps_concurrency,
+        gmaps_depth=gmaps_depth,
+        resume_checkpoint_id=resume_checkpoint_id,
+        linkedin_results_wanted=linkedin_results_wanted,
+        linkedin_fetch_description=linkedin_fetch_description,
+        linkedin_crawl_emails=linkedin_crawl_emails,
     )
     if isinstance(fetch_res, tuple) and len(fetch_res) == 2:
         jobs, audit = fetch_res
@@ -9087,10 +8245,23 @@ def api_search_stream():
     search_scope = request.args.get("search_scope", "both").strip().lower()
     auto_categories = request.args.get("auto_categories", "true").lower() in ("true", "1", "yes", "on")
     custom_categories = request.args.get("custom_categories", "")
+    raw_conc = request.args.get("gmaps_concurrency") or request.args.get("concurrency")
+    from services.gosom_maps_scraper import clamp_concurrency as _clamp_conc, clamp_depth as _clamp_depth
+    gmaps_concurrency = _clamp_conc(raw_conc) if raw_conc not in (None, "", "auto") else None
+    gmaps_depth = _clamp_depth(request.args.get("gmaps_depth"), default=1)
+    resume_checkpoint_id = request.args.get("resume_checkpoint_id", "").strip() or None
+    from services.linkedin_jobspy_scraper import clamp_results_wanted as _clamp_li_limit
+    raw_li_limit = request.args.get("linkedin_results_wanted")
+    linkedin_results_wanted = _clamp_li_limit(raw_li_limit) if raw_li_limit not in (None, "", "auto") else None
+    linkedin_fetch_description = request.args.get("linkedin_fetch_description", "true").lower() in ("true", "1", "yes", "on")
+    linkedin_crawl_emails = request.args.get("linkedin_crawl_emails", "false").lower() in ("true", "1", "yes", "on")
     days = _published_since_to_days(published_since)
 
     if not keyword:
         return jsonify({"status": "error", "message": "Bitte ein Stichwort eingeben"}), 400
+
+    from routes.search import _register_cancel_event, _release_cancel_event
+    cancel_ev = _register_cancel_event(search_run_id)
 
     @stream_with_context
     def generate_events():
@@ -9116,6 +8287,13 @@ def api_search_stream():
                     search_scope=search_scope,
                     auto_categories=auto_categories,
                     custom_categories=custom_categories,
+                    gmaps_concurrency=gmaps_concurrency,
+                    gmaps_depth=gmaps_depth,
+                    resume_checkpoint_id=resume_checkpoint_id,
+                    cancel_event=cancel_ev,
+                    linkedin_results_wanted=linkedin_results_wanted,
+                    linkedin_fetch_description=linkedin_fetch_description,
+                    linkedin_crawl_emails=linkedin_crawl_emails,
                 )
                 if isinstance(fetch_res, tuple) and len(fetch_res) == 2:
                     jobs, audit = fetch_res
@@ -9180,6 +8358,7 @@ def api_search_stream():
                 logger.exception("Search stream error: %s", exc)
                 q.put(("error", {"status": "error", "message": str(exc)}))
             finally:
+                _release_cancel_event(search_run_id)
                 q.put(("done", None))
 
         t = threading.Thread(target=worker, daemon=True)
@@ -9314,17 +8493,19 @@ def api_inline_start_auto_extraction():
                         })
 
     raw_jobs = data.get("jobs")
-    if not isinstance(raw_jobs, list) or not raw_jobs:
-        if search_run_id:
-            with search_runs_lock:
-                s_run = search_runs.get(search_run_id)
-                if s_run and isinstance(s_run.get("jobs"), list):
-                    raw_jobs = s_run["jobs"]
-        if not isinstance(raw_jobs, list) or not raw_jobs:
-            raw_jobs = search_cache.get("jobs")
-            if not isinstance(raw_jobs, list) or not raw_jobs:
-                cache_disk = _load_search_cache_from_disk()
-                raw_jobs = cache_disk.get("jobs") or []
+    if search_run_id:
+        with search_runs_lock:
+            requested_run = search_runs.get(search_run_id)
+            if requested_run is None:
+                return jsonify(success=False, message="Search run not found"), 404
+            # The run is authoritative. Client payloads and the latest cache may
+            # belong to another tab, profession, or source selection.
+            raw_jobs = copy.deepcopy(requested_run.get("jobs") or [])
+            data = {**data, "keyword": requested_run.get("keyword", ""),
+                    "location": requested_run.get("location", ""),
+                    "published_since": requested_run.get("published_since", "all")}
+        if not raw_jobs:
+            return jsonify(success=False, message="This search run has no results"), 400
     if not isinstance(raw_jobs, list) or not raw_jobs:
         return jsonify({"success": False, "message": "Keine Stellen für die Extraktion übergeben"}), 400
 
@@ -9446,6 +8627,10 @@ def api_inline_pause_auto_job(job_id: str):
     logger.info("[AutoJob %s] Pause requested.", job_id[:8])
     from services.manual_captcha_service import get_manual_captcha_manager
     get_manual_captcha_manager().cancel_all_for_job(job_id)
+    with auto_extraction_threads_lock:
+        cev = auto_extraction_cancel_events.get(job_id)
+        if cev is not None:
+            cev.set()
     with auto_extraction_jobs_lock:
         job = auto_extraction_jobs.get(job_id)
         if not job:
@@ -9514,12 +8699,17 @@ def api_inline_continue_auto_job(job_id: str):
         job["updated_at"] = datetime.now().isoformat()
         _save_auto_extraction_jobs_to_disk()
 
-    # Wait for previous thread to finish if still shutting down
+    # Wait for previous thread to finish cleanly before resuming (prevent overlapping runners!)
     with auto_extraction_threads_lock:
+        prev_ev = auto_extraction_cancel_events.get(job_id)
+        if prev_ev is not None:
+            prev_ev.set()
         prev_thread = auto_extraction_threads.get(job_id)
-        if prev_thread and prev_thread.is_alive():
-            logger.info("[AutoJob %s] Waiting for previous thread to exit cleanly before resuming...", job_id[:8])
-            prev_thread.join(timeout=5.0)
+    if prev_thread and prev_thread.is_alive():
+        logger.info("[AutoJob %s] Waiting for previous thread to exit cleanly before resuming...", job_id[:8])
+        prev_thread.join(timeout=8.0)
+        if prev_thread.is_alive():
+            return jsonify({"success": False, "message": "Vorheriger Lauf wird noch beendet, bitte kurz warten"}), 409
 
     t = threading.Thread(target=_run_auto_extraction_job, args=(job_id,), daemon=True)
     with auto_extraction_threads_lock:
@@ -9534,6 +8724,10 @@ def api_inline_continue_auto_job(job_id: str):
 def api_inline_stop_auto_job(job_id: str):
     from services.manual_captcha_service import get_manual_captcha_manager
     get_manual_captcha_manager().cancel_all_for_job(job_id)
+    with auto_extraction_threads_lock:
+        cev = auto_extraction_cancel_events.get(job_id)
+        if cev is not None:
+            cev.set()
     with auto_extraction_jobs_lock:
         job = auto_extraction_jobs.get(job_id)
         if not job:
@@ -9662,23 +8856,49 @@ def api_inline_download_auto_job(job_id: str):
         if not job:
             return jsonify({"success": False, "message": "Auto-Extraktionsjob nicht gefunden"}), 404
         _sync_progress_into_job(job_id)
-        jobs = list(job.get("jobs") or [])
+        jobs = copy.deepcopy(job.get("jobs") or [])
         keyword = str(job.get("keyword") or "")
 
-    filter_mode = request.args.get("filter", "all")
-    prepared_jobs = _prepare_download_jobs(jobs, filter_mode=filter_mode)
-    if not prepared_jobs:
-        prepared_jobs = [normalize_job_opportunity_row(j) for j in jobs if isinstance(j, dict)]
-    if not prepared_jobs:
+    from services.search_exports import save_run_export, normalize_export_filter
+    emails_only = request.args.get("emails_only", "").strip().lower() in ("1", "true", "yes")
+    try:
+        filter_mode = normalize_export_filter(request.args.get("filter", "all"), emails_only=emails_only)
+    except ValueError as exc:
+        return jsonify(success=False, message=str(exc)), 400
+    if not jobs:
         return jsonify({"success": False, "message": "Keine Stellenangebote verfügbar"}), 400
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    slug = _sanitize_export_slug(keyword, fallback=f"auto_{job_id[:8]}")
-    AUTO_EXTRACTION_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    file_path = AUTO_EXTRACTION_EXPORT_DIR / f"{timestamp}_{slug}_{job_id[:8]}.xlsx"
-    df = _build_excel_export_dataframe(prepared_jobs)
-    df.to_excel(file_path, index=False)
-    return send_file(file_path, as_attachment=True, download_name=file_path.name)
+    # Counters shown in the UI are recomputed from exactly the rows this job exports.
+    _sync_auto_job_quality_counters(job_id, jobs)
+    run_id = str(job.get("search_run_id") or f"legacy_auto_{job_id}")
+    with search_runs_lock:
+        selected_sources = search_runs.get(run_id, {}).get("selected_sources")
+    try:
+        file_path = save_run_export(jobs, keyword, run_id, _build_excel_export_dataframe,
+                                   metadata={"selected_sources": selected_sources, "filter": filter_mode,
+                                             "emails_only": emails_only, "auto_job_id": job_id})
+    except ValueError as exc:
+        return jsonify(success=False, message=str(exc)), 400
+    return send_file(file_path, as_attachment=True,
+                     download_name=_build_download_filename(f"{keyword}_{run_id}_{job_id}", fallback="auto_extraction"))
+
+
+def _sync_auto_job_quality_counters(job_id: str, records: List[Dict]) -> Dict[str, Any]:
+    """Set a job's UI counters from the same quality pass the Excel export uses."""
+    try:
+        metrics = _export_quality_metrics(_build_excel_export_dataframe(records))
+    except Exception as exc:
+        logger.warning("[AutoJob %s] Could not compute export quality metrics: %s", str(job_id)[:8], exc)
+        return {}
+    with auto_extraction_jobs_lock:
+        job = auto_extraction_jobs.get(job_id)
+        if job is not None:
+            job["emails_found"] = metrics["unique_emails"]
+            job["recruitment_emails"] = metrics["valid_recruitment_emails"]
+            job["forms_found"] = metrics["verified_forms"]
+            job["external_links"] = metrics["direct_application_links"]
+            job["quality_metrics"] = metrics
+    return metrics
 
 
 @app.route("/api/inline/auto-jobs/history", methods=["GET"])
@@ -10870,101 +10090,52 @@ def continue_auto_extraction():
     return jsonify({"status": "success", "message": "Fortsetzen angefordert."})
 
 
+def _download_extraction_snapshot(status, kind):
+    """Legacy integrations export only their own extraction snapshot, never latest search data."""
+    import hashlib
+    from services.search_exports import save_run_export
+    with status_lock:
+        snapshot = copy.deepcopy(status)
+    jobs = snapshot.get("jobs") or []
+    if not jobs:
+        return jsonify(error="No results belong to this extraction"), 400
+    row_runs = {row.get("search_run_id") for row in jobs if isinstance(row, dict) and row.get("search_run_id")}
+    if len(row_runs) > 1:
+        return jsonify(error="Extraction contains records from different search runs"), 409
+    run_id = snapshot.get("search_run_id") or next(iter(row_runs), "")
+    requested = request.args.get("search_run_id", "").strip()
+    if requested and requested != run_id:
+        return jsonify(error="Requested run does not own this extraction"), 409
+    if not run_id:
+        fingerprint = hashlib.sha256(json.dumps(jobs, sort_keys=True, default=str).encode()).hexdigest()[:20]
+        run_id = f"legacy_{kind}_{fingerprint}"
+    with search_runs_lock:
+        origin = copy.deepcopy(search_runs.get(run_id, {}))
+    keyword = str(origin.get("keyword") or snapshot.get("keyword") or kind)
+    try:
+        emails_only = request.args.get("emails_only", "").strip().lower() in ("1", "true", "yes")
+        path = save_run_export(jobs, keyword, run_id, _build_excel_export_dataframe,
+            metadata={"filter": request.args.get("filter", "all"), "emails_only": emails_only,
+                      "selected_sources": origin.get("selected_sources"), "extraction_kind": kind})
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    return send_file(path, as_attachment=True, download_name=_build_download_filename(f"{keyword}_{run_id}", fallback=kind))
+
+
 @app.route("/download_results")
 def download_results():
-    with status_lock:
-        jobs = list(extraction_status.get("jobs", []))
-    if not jobs:
-        jobs = list(search_cache.get("jobs", []))
-    keyword = str(search_cache.get("keyword") or "").strip()
-
-    if not jobs:
-        return jsonify({"error": "Keine Extraktionsergebnisse verfügbar."}), 400
-
-    filter_mode = request.args.get("filter", "all")
-    jobs = _prepare_download_jobs(jobs, filter_mode=filter_mode)
-    if not jobs:
-        return jsonify({"error": "Keine passenden Stellenangebote zum Download verfügbar."}), 400
-
-    temp_file = _save_auto_extraction_export_records(
-        jobs,
-        keyword,
-        fallback_slug="manual_extraction",
-    )
-
-    return send_file(
-        temp_file,
-        as_attachment=True,
-        download_name=_build_download_filename(keyword, fallback="stellenangebote"),
-    )
+    return _download_extraction_snapshot(extraction_status, "manual_extraction")
 
 
 @app.route("/download_auto_results")
 def download_auto_results():
-    with status_lock:
-        jobs = list(auto_extraction_status.get("jobs", []))
-    if not jobs:
-        jobs = list(search_cache.get("jobs", []))
-    keyword = str(search_cache.get("keyword") or "").strip()
-
-    if not jobs:
-        return jsonify({"error": "Keine Auto-Extraktionsergebnisse verfügbar."}), 400
-
-    filter_mode = request.args.get("filter", "all")
-    jobs = _prepare_download_jobs(jobs, filter_mode=filter_mode)
-    if not jobs:
-        return jsonify({"error": "Keine passenden Stellenangebote zum Download verfügbar."}), 400
-
-    temp_file = _save_auto_extraction_export_records(
-        jobs,
-        keyword,
-        fallback_slug="auto_extraction",
-    )
-
-    return send_file(
-        temp_file,
-        as_attachment=True,
-        download_name=_build_download_filename(keyword, fallback="stellenangebote_auto"),
-    )
+    return _download_extraction_snapshot(auto_extraction_status, "auto_extraction")
 
 
 @app.route("/api/search/download", methods=["GET"])
 def api_search_download():
-    """Direct Excel export of the matching search results using the exact 21-column schema."""
-    search_run_id = request.args.get("search_run_id", "").strip()
-    jobs = []
-    keyword = ""
-    if search_run_id:
-        with search_runs_lock:
-            s_run = search_runs.get(search_run_id)
-            if s_run:
-                jobs = list(s_run.get("jobs") or [])
-                keyword = str(s_run.get("keyword") or "")
-    if not jobs:
-        jobs = list(search_cache.get("jobs", []))
-        if not jobs:
-            persisted = _load_search_cache_from_disk()
-            jobs = persisted.get("jobs", [])
-        if jobs and not keyword:
-            keyword = str(search_cache.get("keyword") or "").strip()
-    if not jobs:
-        return jsonify({"error": "Keine Suchergebnisse zum Download vorhanden."}), 400
-
-    filter_mode = request.args.get("filter", "all")
-    prepared_jobs = _prepare_download_jobs(jobs, filter_mode=filter_mode)
-    if not prepared_jobs:
-        return jsonify({"error": "Keine passenden Stellenangebote zum Download verfügbar."}), 400
-
-    temp_file = _save_auto_extraction_export_records(
-        prepared_jobs,
-        keyword,
-        fallback_slug="suchergebnisse",
-    )
-    return send_file(
-        temp_file,
-        as_attachment=True,
-        download_name=_build_download_filename(keyword, fallback="suchergebnisse"),
-    )
+    from routes.search import api_search_download as run_download
+    return run_download()
 
 
 @app.route("/job/<path:refnr>")
@@ -11288,14 +10459,24 @@ def _create_google_maps_job(
     target_title: str = "",
     job_type: str = "both",
     client_id: str = "",
+    location: str = "",
+    concurrency: Optional[int] = None,
+    depth: int = 1,
+    extract_emails: bool = True,
 ) -> str:
+    from services.gosom_maps_scraper import clamp_concurrency, clamp_depth, get_default_concurrency
+
     job_id = str(uuid.uuid4())
     now = datetime.now().isoformat()
     job = {
         "job_id": job_id,
         "query": query,
+        "location": str(location or "").strip(),
         "max_results": max_results,
         "radius": radius,
+        "concurrency": clamp_concurrency(concurrency) if concurrency is not None else get_default_concurrency(),
+        "depth": clamp_depth(depth, default=1),
+        "extract_emails": bool(extract_emails),
         "verify_opportunities": bool(verify_opportunities),
         "target_title": str(target_title or "").strip(),
         "job_type": str(job_type or "both").strip().lower(),
@@ -11315,6 +10496,7 @@ def _create_google_maps_job(
         "created_at": now,
         "updated_at": now,
         "finished_at": "",
+        "_active_scraper": None,
     }
     with google_maps_jobs_lock:
         google_maps_jobs[job_id] = job
@@ -11332,14 +10514,19 @@ def _set_google_maps_job(job_id: str, **kwargs) -> bool:
 
 
 def _run_google_maps_discovery(job_id: str) -> None:
-    """Phase 1 only: Search Google Maps for businesses, return count.
-    Does NOT process businesses or extract emails."""
+    """Phase 1: Search Google Maps via gosom/google-maps-scraper and return discovered businesses."""
+    from services.gosom_maps_scraper import GosomMapsScraper, build_german_queries
+
     with google_maps_jobs_lock:
         job = google_maps_jobs.get(job_id)
         if not job:
             return
         query = str(job.get("query") or "")
+        location = str(job.get("location") or "").strip()
         max_results = int(job.get("max_results") or 50)
+        concurrency = int(job.get("concurrency") or 2)
+        depth = int(job.get("depth") or 1)
+        extract_emails = bool(job.get("extract_emails", True))
 
     if not query:
         _set_google_maps_job(job_id, phase="error", last_error="Kein Suchbegriff angegeben")
@@ -11347,25 +10534,57 @@ def _run_google_maps_discovery(job_id: str) -> None:
 
     _set_google_maps_job(job_id, is_running=True, phase="scraping_maps")
 
-    scraper = None
+    scraper = GosomMapsScraper(concurrency=concurrency, depth=depth)
+    _set_google_maps_job(job_id, _active_scraper=scraper)
+
+    def stop_check():
+        with google_maps_jobs_lock:
+            j = google_maps_jobs.get(job_id)
+            return not j or j.get("stop_requested", False)
+
+    def on_business(biz: Dict[str, Any]):
+        with google_maps_jobs_lock:
+            j = google_maps_jobs.get(job_id)
+            if j is not None:
+                res = list(j.get("results") or [])
+                res.append(biz)
+                j["results"] = res
+                j["total_businesses"] = len(res)
+                j["emails_found"] = sum(1 for r in res if r.get("email") or r.get("emails"))
+                j["updated_at"] = datetime.now().isoformat()
+
     try:
-        scraper = GoogleMapsBusinessScraper(headless=True)
+        if location:
+            queries = build_german_queries(
+                profession=query,
+                location=location,
+                cities=[location],
+                max_terms=4,
+                max_cities=1,
+            )
+        else:
+            queries = [{"query": query, "city": "", "profession": query}]
 
-        def stop_check():
-            with google_maps_jobs_lock:
-                j = google_maps_jobs.get(job_id)
-                return not j or j.get("stop_requested", False)
-
-        businesses = scraper.search_businesses(
-            query, max_results=max_results, stop_check=stop_check,
+        run_res = scraper.run_queries(
+            queries,
+            concurrency=concurrency,
+            depth=depth,
+            extract_emails=extract_emails,
+            max_results=max_results,
+            stop_check=stop_check,
+            on_business=on_business,
+            default_city=location,
+            profession_context=query,
         )
+        businesses = run_res.get("businesses") or []
 
-        if stop_check():
+        if run_res.get("cancelled") or stop_check():
             _set_google_maps_job(
                 job_id,
                 is_running=False,
                 phase="stopped",
                 total_businesses=len(businesses),
+                emails_found=sum(1 for r in businesses if r.get("email") or r.get("emails")),
                 results=businesses,
             )
             return
@@ -11375,10 +10594,11 @@ def _run_google_maps_discovery(job_id: str) -> None:
             is_running=False,
             phase="ready_to_extract",
             total_businesses=len(businesses),
+            emails_found=sum(1 for r in businesses if r.get("email") or r.get("emails")),
             results=businesses,
+            last_error=run_res.get("error") or "",
             finished_at=datetime.now().isoformat(),
         )
-
     except Exception as exc:
         logger.error("Google Maps discovery %s failed: %s", job_id, exc)
         _set_google_maps_job(
@@ -11389,8 +10609,7 @@ def _run_google_maps_discovery(job_id: str) -> None:
             finished_at=datetime.now().isoformat(),
         )
     finally:
-        if scraper:
-            scraper.close()
+        _set_google_maps_job(job_id, _active_scraper=None)
 
 
 def _run_google_maps_extraction(job_id: str) -> None:
@@ -11477,12 +10696,18 @@ def _run_google_maps_extraction(job_id: str) -> None:
 
 
 def _run_google_maps_job(job_id: str) -> None:
+    from services.gosom_maps_scraper import GosomMapsScraper, build_german_queries
+
     with google_maps_jobs_lock:
         job = google_maps_jobs.get(job_id)
         if not job:
             return
         query = str(job.get("query") or "")
+        location = str(job.get("location") or "").strip()
         max_results = int(job.get("max_results") or 50)
+        concurrency = int(job.get("concurrency") or 2)
+        depth = int(job.get("depth") or 1)
+        extract_emails = bool(job.get("extract_emails", True))
         verify_opportunities = bool(job.get("verify_opportunities"))
         target_title = str(job.get("target_title") or "")
         job_type = str(job.get("job_type") or "both")
@@ -11502,26 +10727,47 @@ def _run_google_maps_job(job_id: str) -> None:
         except Exception as c_exc:
             logger.warning("Could not load candidate profile for client %s: %s", client_id, c_exc)
 
-    scraper = None
-    try:
-        scraper = GoogleMapsBusinessScraper(headless=True)
+    gmaps_scraper = GosomMapsScraper(concurrency=concurrency, depth=depth)
+    _set_google_maps_job(job_id, _active_scraper=gmaps_scraper)
 
+    verify_scraper = None
+    try:
         def stop_check():
             with google_maps_jobs_lock:
                 j = google_maps_jobs.get(job_id)
                 return not j or j.get("stop_requested", False)
 
-        # Phase 1: Search Google Maps for businesses
-        businesses = scraper.search_businesses(
-            query, max_results=max_results, stop_check=stop_check,
-        )
+        # Phase 1: Discover businesses + emails via gosom/google-maps-scraper
+        if location:
+            queries = build_german_queries(
+                profession=query,
+                location=location,
+                cities=[location],
+                max_terms=4,
+                max_cities=1,
+            )
+        else:
+            queries = [{"query": query, "city": "", "profession": query}]
 
-        if stop_check():
+        run_res = gmaps_scraper.run_queries(
+            queries,
+            concurrency=concurrency,
+            depth=depth,
+            extract_emails=extract_emails,
+            max_results=max_results,
+            stop_check=stop_check,
+            default_city=location,
+            profession_context=query,
+        )
+        businesses = run_res.get("businesses") or []
+
+        if run_res.get("cancelled") or stop_check():
             _set_google_maps_job(
                 job_id,
                 is_running=False,
                 phase="stopped",
                 total_businesses=len(businesses),
+                emails_found=sum(1 for r in businesses if r.get("email") or r.get("emails")),
                 results=businesses,
             )
             return
@@ -11530,26 +10776,29 @@ def _run_google_maps_job(job_id: str) -> None:
             job_id,
             phase="extracting_emails",
             total_businesses=len(businesses),
+            emails_found=sum(1 for r in businesses if r.get("email") or r.get("emails")),
             results=businesses,
         )
 
-        # Phase 2: Process each business concurrently (enrich details + parallel email crawling)
+        # Phase 2: Verify websites for Ausbildung opportunities while preserving gosom emails
+        verify_scraper = GoogleMapsBusinessScraper(headless=True)
+
         def on_progress_job(current_idx, biz):
             with google_maps_jobs_lock:
                 j = google_maps_jobs.get(job_id)
                 if j:
                     j["current_index"] = current_idx
                     j["results"] = businesses
-                    j["emails_found"] = scraper.stats.get("emails_found", 0)
-                    j["vacancies_found"] = scraper.stats.get("vacancies_found", 0)
-                    j["forms_found"] = scraper.stats.get("forms_found", 0)
-                    j["no_email"] = scraper.stats.get("no_email", 0)
-                    j["failed"] = scraper.stats.get("failed", 0)
+                    j["emails_found"] = sum(1 for r in businesses if r.get("email") or r.get("emails"))
+                    j["vacancies_found"] = verify_scraper.stats.get("vacancies_found", 0)
+                    j["forms_found"] = verify_scraper.stats.get("forms_found", 0)
+                    j["no_email"] = sum(1 for r in businesses if not (r.get("email") or r.get("emails")))
+                    j["failed"] = verify_scraper.stats.get("failed", 0)
                     j["updated_at"] = datetime.now().isoformat()
 
-        scraper.process_businesses_concurrent(
+        verify_scraper.process_businesses_concurrent(
             businesses,
-            max_workers=8,
+            max_workers=min(8, max(2, concurrency * 2)),
             on_progress=on_progress_job,
             stop_check=stop_check,
             verify_opportunities=verify_opportunities,
@@ -11559,7 +10808,6 @@ def _run_google_maps_job(job_id: str) -> None:
             candidate_profile=candidate_profile,
         )
 
-        # Done — save export file
         _save_google_maps_export(job_id, businesses, query)
         _set_google_maps_job(
             job_id,
@@ -11578,8 +10826,9 @@ def _run_google_maps_job(job_id: str) -> None:
             finished_at=datetime.now().isoformat(),
         )
     finally:
-        if scraper:
-            scraper.close()
+        _set_google_maps_job(job_id, _active_scraper=None)
+        if verify_scraper:
+            verify_scraper.close()
 
 
 def _build_unified_export_rows(businesses: List[Dict]) -> List[Dict[str, Any]]:
@@ -11682,6 +10931,14 @@ def google_maps_page():
     return redirect(url_for("index", source="google_maps"), code=302)
 
 
+@app.route("/api/google-maps/engine-status", methods=["GET"])
+def api_google_maps_engine_status():
+    """Return gosom/google-maps-scraper binary readiness, supported CLI flags, and catalog coverage."""
+    from services.gosom_maps_scraper import GosomMapsScraper
+
+    return jsonify({"success": True, **GosomMapsScraper.get_binary_status()})
+
+
 @app.route("/api/google-maps/discover", methods=["POST"])
 def api_google_maps_discover():
     """Phase 1 only: Search Google Maps for businesses, show count."""
@@ -11698,6 +10955,10 @@ def api_google_maps_discover():
     target_title = str(data.get("target_title") or "").strip()
     job_type = str(data.get("job_type") or "both").strip().lower()
     client_id = str(data.get("client_id") or "").strip()
+    location = str(data.get("location") or "").strip()
+    concurrency = data.get("concurrency")
+    depth = int(data.get("depth") or 1)
+    extract_emails = bool(data.get("extract_emails", True))
 
     job_id = _create_google_maps_job(
         query=query,
@@ -11707,6 +10968,10 @@ def api_google_maps_discover():
         target_title=target_title,
         job_type=job_type,
         client_id=client_id,
+        location=location,
+        concurrency=concurrency,
+        depth=depth,
+        extract_emails=extract_emails,
     )
     thread = threading.Thread(target=_run_google_maps_discovery, args=(job_id,), daemon=True)
     thread.start()
@@ -11739,6 +11004,10 @@ def api_google_maps_start():
     target_title = str(data.get("target_title") or "").strip()
     job_type = str(data.get("job_type") or "both").strip().lower()
     client_id = str(data.get("client_id") or "").strip()
+    location = str(data.get("location") or "").strip()
+    concurrency = data.get("concurrency")
+    depth = int(data.get("depth") or 1)
+    extract_emails = bool(data.get("extract_emails", True))
 
     job_id = _create_google_maps_job(
         query=query,
@@ -11748,6 +11017,10 @@ def api_google_maps_start():
         target_title=target_title,
         job_type=job_type,
         client_id=client_id,
+        location=location,
+        concurrency=concurrency,
+        depth=depth,
+        extract_emails=extract_emails,
     )
     thread = threading.Thread(target=_run_google_maps_job, args=(job_id,), daemon=True)
     thread.start()
@@ -11880,15 +11153,27 @@ def api_google_maps_status(job_id: str):
 
 @app.route("/api/google-maps/stop/<job_id>", methods=["POST"])
 def api_google_maps_stop(job_id: str):
+    active_scraper = None
     with google_maps_jobs_lock:
         job = google_maps_jobs.get(job_id)
-        if not job:
-            return jsonify({"success": False, "message": "Job nicht gefunden"}), 404
-        job["stop_requested"] = True
-        job["updated_at"] = datetime.now().isoformat()
-    # Also notify checkpoint manager if active
+        if job:
+            job["stop_requested"] = True
+            job["updated_at"] = datetime.now().isoformat()
+            active_scraper = job.get("_active_scraper")
+
+    if active_scraper is not None:
+        try:
+            active_scraper.cancel()
+        except Exception as exc:
+            logger.debug("Cancel active Google Maps scraper warning: %s", exc)
+
     from services.geographic_checkpoint_manager import geographic_checkpoint_manager
-    geographic_checkpoint_manager.pause_checkpoint(job_id)
+    from services.nationwide_discovery_engine import nationwide_discovery_engine
+
+    cp_paused = geographic_checkpoint_manager.pause_checkpoint(job_id)
+    engine_stopped = nationwide_discovery_engine.stop_job(job_id)
+    if not job and not cp_paused and not engine_stopped:
+        return jsonify({"success": False, "message": "Job nicht gefunden"}), 404
     return jsonify({"success": True, "message": "Stop-Signal gesendet"})
 
 
@@ -11896,9 +11181,24 @@ def api_google_maps_stop(job_id: str):
 def api_google_maps_resume(job_id: str):
     """Resume an interrupted or paused nationwide discovery job from disk checkpoint."""
     from services.geographic_checkpoint_manager import geographic_checkpoint_manager
+    from services.nationwide_discovery_engine import nationwide_discovery_engine
+
+    data = request.get_json(silent=True) or {}
     cp = geographic_checkpoint_manager.resume_checkpoint(job_id)
     if not cp:
         return jsonify({"success": False, "message": f"Kein Checkpoint für Job {job_id} gefunden"}), 404
+
+    if cp.get("pending_regions"):
+        nationwide_discovery_engine.create_and_start_job(
+            search_id=job_id,
+            keyword=str(cp.get("profession") or ""),
+            location=str(cp.get("location") or ""),
+            categories=list(cp.get("categories") or []),
+            concurrency=data.get("concurrency"),
+            depth=int(data.get("depth") or 1),
+            resume_existing=True,
+        )
+
     return jsonify({
         "success": True,
         "job_id": job_id,
@@ -12013,6 +11313,30 @@ def api_google_maps_export(job_id: str, fmt: str):
         as_attachment=True,
         download_name=file_path.name,
     )
+
+
+def _prepare_bundesapi_results(rows):
+    """Enrich matches from existing sources without rewriting any collected file."""
+    from services.vacancy_identity import merge_vacancies
+    from services.contamination_detector import attach_contact_provenance, detect_and_clean_cross_employer_contamination
+    merged = merge_vacancies(rows)
+    prepared = [attach_contact_provenance({**row, **normalize_job_opportunity_row(row)},
+                source_url=row.get("job_listing_url", ""), extraction_method="bundesapi",
+                email_verified=False) for row in merged]
+    cleaned, _ = detect_and_clean_cross_employer_contamination(prepared)
+    for row in cleaned:
+        row["email_verified"] = False
+    return cleaned
+
+
+from routes.bundesapi import bundesapi_bp
+from routes.linkedin_jobs import linkedin_bp
+app.register_blueprint(bundesapi_bp)
+app.register_blueprint(linkedin_bp)
+app.extensions["bundesapi_prepare_results"] = _prepare_bundesapi_results
+app.extensions["bundesapi_excel_dataframe"] = _build_excel_export_dataframe
+app.extensions["save_search_export_records"] = _save_auto_extraction_export_records
+app.extensions["search_excel_dataframe"] = _build_excel_export_dataframe
 
 
 if __name__ == "__main__":

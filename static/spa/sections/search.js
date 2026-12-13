@@ -14,66 +14,41 @@
 
         const escapeHtml = window.SPAUtils.escapeHtml;
         const INDEX_STATE_KEY = "aa_index_form_state_v2";
+        const sourceSelector = window.createSourceSelector({
+            onChange: () => handleSearchSourceChange(),
+            onProgress: data => setSearchProgress(searchUi1, data),
+            onResults: data => renderResults(searchUi1, data),
+        });
 
         function updateFilterSummaryBadge() {
             const badge = document.getElementById("filters_summary_badge");
             if (!badge) return;
-            const srcEl = document.getElementById("search_source_1");
-            const dateEl = document.getElementById("published_since");
             const radEl = document.getElementById("search_radius");
-
-            const srcLabels = {
-                all: "All Sources",
-                job_portals: "Job Portals Only",
-                google_maps: "Google Maps Only",
-            };
-            const dateLabels = {
-                "30days": "30 Days",
-                "14days": "14 Days",
-                "7days": "7 Days",
-                all: "All Listings",
-            };
-            const srcVal = srcEl ? srcEl.value : "all";
-            const srcText = srcLabels[srcVal] || "All Sources";
-            const radText = (radEl && radEl.value) ? ` • +${radEl.value} km` : "";
-
-            if (srcVal === "google_maps") {
-                badge.textContent = `${srcText}${radText}`;
-            } else {
-                const dateText = dateLabels[dateEl ? dateEl.value : "30days"] || "30 Days";
-                badge.textContent = `${srcText} • ${dateText}${radText}`;
+            const radText = (radEl && radEl.value) ? `${radEl.value} km` : "Exact City";
+            if (sourceSelector) {
+                badge.textContent = `${sourceSelector.selected().length} sources • ${radText}`;
+                return;
             }
+            badge.textContent = radText;
         }
 
         function handleSearchSourceChange() {
             const srcEl = document.getElementById("search_source_1");
             if (!srcEl) return;
-            const val = srcEl.value; // 'all', 'job_portals', 'google_maps'
+            const val = srcEl.value;
+            const selected = sourceSelector.selected();
 
             const aiSection = document.getElementById("ai_employer_detection_section");
-            const pubSinceItem = document.getElementById("filter_item_published_since");
-
-            // 1. AI Employer Detection visibility:
-            // Google Maps Only or All Sources -> Visible
-            // Job Portals Only -> Hidden completely
+            const hideMapsControls = !selected.includes("google_maps");
             if (aiSection) {
-                if (val === "job_portals") {
-                    aiSection.style.display = "none";
-                } else {
-                    aiSection.style.display = "block";
-                }
+                aiSection.style.display = hideMapsControls ? "none" : "block";
             }
 
-            // 2. Publication Period filter inside Advanced Filters:
-            // Job Portals Only or All Sources -> Visible
-            // Google Maps Only -> Hidden (maps has no publication date)
-            if (pubSinceItem) {
-                if (val === "google_maps") {
-                    pubSinceItem.style.display = "none";
-                } else {
-                    pubSinceItem.style.display = "block";
-                }
-            }
+            const supportsRadius = selected.some(id => ["linkedin", "arbeitsagentur", "arbeitsagentur_scraper"].includes(id));
+            const advWrapper = document.getElementById("advanced_filters_wrapper");
+            const radiusItem = document.getElementById("filter_item_radius");
+            if (radiusItem) radiusItem.style.display = supportsRadius ? "block" : "none";
+            if (advWrapper) advWrapper.style.display = supportsRadius ? "block" : "none";
 
             updateFilterSummaryBadge();
 
@@ -92,7 +67,6 @@
                 mode: modeChecked ? modeChecked.value : "ausbildung",
                 keyword: document.getElementById("keyword") ? document.getElementById("keyword").value : "",
                 location: document.getElementById("location") ? document.getElementById("location").value : "",
-                published_since: document.getElementById("published_since") ? document.getElementById("published_since").value : "30days",
                 search_source_1: document.getElementById("search_source_1") ? document.getElementById("search_source_1").value : "all",
                 radius: document.getElementById("search_radius") ? document.getElementById("search_radius").value : "",
             };
@@ -157,6 +131,14 @@
                     const radEl = document.getElementById("search_radius");
                     if (radEl) radEl.value = String(state.radius);
                 }
+                if (state.gmaps_concurrency !== undefined) {
+                    const concEl = document.getElementById("gmaps_concurrency");
+                    if (concEl) concEl.value = String(state.gmaps_concurrency);
+                }
+                if (state.linkedin_results_wanted !== undefined) {
+                    const liEl = document.getElementById("linkedin_results_wanted");
+                    if (liEl) liEl.value = String(state.linkedin_results_wanted);
+                }
                 updateFilterSummaryBadge();
             } catch (_error) {
                 // Ignore invalid local state.
@@ -170,6 +152,8 @@
                 "published_since",
                 "search_source_1",
                 "search_radius",
+                "gmaps_concurrency",
+                "linkedin_results_wanted",
                 "keyword_2",
                 "location_2",
                 "published_since_2",
@@ -216,9 +200,9 @@
         let monLogQuery = "";
         let monDashboardInitialized = false;
 
-        function startExecutionTimer() {
+        function startExecutionTimer(reset = true) {
             if (monTimerInterval) clearInterval(monTimerInterval);
-            monStartTime = Date.now();
+            if (reset || !monStartTime) monStartTime = Date.now();
             const timerEl = document.getElementById("mon_exec_timer");
             monTimerInterval = setInterval(() => {
                 if (!monStartTime || !timerEl) return;
@@ -237,6 +221,20 @@
                 monTimerInterval = null;
             }
         }
+
+        function showUnconfirmedBackendProgress() {
+            const status = window.JobScoutBackend?.getState().status;
+            if (status !== "offline" && document.body.dataset.backendProgress !== "unconfirmed") return;
+            stopExecutionTimer();
+            const text = status === "offline" ? "Backend Offline" : "Backend reconnected — awaiting fresh search status";
+            for (const id of ["search_progress_title_1", "search_progress_title_2", "mon_pipeline_summary"]) {
+                const element = document.getElementById(id);
+                if (element) element.textContent = text;
+            }
+            const worker = document.getElementById("mon_worker_active");
+            if (worker) worker.textContent = "Worker status unavailable";
+        }
+        window.addEventListener("jobscout:backend-status", showUnconfirmedBackendProgress);
 
         function renderTerminalLogs(ui) {
             const terminal = (ui && ui.consoleTerminal) || document.getElementById("scraper_console_terminal_1");
@@ -334,11 +332,30 @@
             }).join("");
         }
 
+        async function downloadSearchResults(ui) {
+            const runId = ui.currentSearchRunId;
+            if (!runId) return;
+            const response = await fetch(`/api/search/download?search_run_id=${encodeURIComponent(runId)}`);
+            if (!response.ok) {
+                const data = await response.json();
+                throw new Error(data.error || "Could not download search results.");
+            }
+            const blob = await response.blob();
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = `search_results_${runId}.xlsx`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+
         function initDashboardControls(ui) {
             if (monDashboardInitialized) return;
             monDashboardInitialized = true;
 
-            // 1. Dashboard body minimize / expand toggle
+            // 1. Dashboard body minimize / expand toggle & Stop Search handler
             const toggleBtn = document.getElementById("mon_dashboard_toggle");
             const bodyEl = document.getElementById("mon_dashboard_body");
             if (toggleBtn && bodyEl) {
@@ -348,6 +365,42 @@
                     toggleBtn.textContent = isCollapsed ? "▲" : "▼";
                 });
             }
+
+            const stopSearchBtn = document.getElementById("mon_stop_search_btn");
+            if (stopSearchBtn) {
+                stopSearchBtn.addEventListener("click", async () => {
+                    const activeUi = searchUi1;
+                    const runId = activeUi.currentSearchRunId;
+                    if (!runId) return;
+                    stopSearchBtn.disabled = true;
+                    stopSearchBtn.textContent = "Stopping & preparing download...";
+                    try {
+                        const response = await fetch(`/api/search/cancel/${encodeURIComponent(runId)}`, { method: "POST" });
+                        const data = await response.json();
+                        if (!response.ok || !data.success) throw new Error(data.message || "Could not stop search.");
+                        activeUi.searchStopped = true;
+                        logToConsole(activeUi, "Stop requested. Waiting for in-flight requests and collecting partial results...", "warning", "search");
+                        const results = await sourceSelector.recover(runId);
+                        if (activeUi.currentSearchRunId !== runId) return;
+                        if (results) renderResults(activeUi, results);
+                        setLoading(activeUi, false);
+                        await downloadSearchResults(activeUi);
+                    } catch (error) {
+                        showError(activeUi, error.message || "Could not stop and download results.");
+                    } finally {
+                        stopSearchBtn.disabled = false;
+                        stopSearchBtn.textContent = "Stop & download";
+                    }
+                });
+            }
+
+            const downloadSearchBtn = document.getElementById("mon_download_search_btn");
+            if (downloadSearchBtn) downloadSearchBtn.addEventListener("click", async () => {
+                downloadSearchBtn.disabled = true;
+                try { await downloadSearchResults(searchUi1); }
+                catch (error) { showError(searchUi1, error.message); }
+                finally { downloadSearchBtn.disabled = false; }
+            });
 
             // 2. Portal Drawers
             document.querySelectorAll("[data-portal-toggle]").forEach(btn => {
@@ -477,6 +530,34 @@
         }
 
         function setSearchProgress(ui, progressData) {
+            if (window.JobScoutBackend?.getState().status === "offline") {
+                showUnconfirmedBackendProgress();
+                return;
+            }
+            if (progressData.portals || progressData.workers) {
+                const wasUnconfirmed = document.body.dataset.backendProgress === "unconfirmed";
+                window.JobScoutBackend?.progressConfirmed();
+                if (wasUnconfirmed && ui.progressTitle) ui.progressTitle.textContent = "Live Search Progress";
+                if (wasUnconfirmed && progressData.workers?.running > 0 && !monTimerInterval) startExecutionTimer(false);
+            }
+            sourceSelector.updateProgress(progressData);
+            const baChanges = progressData.source_results?.arbeitsagentur;
+            if (baChanges) {
+                if (!ui.bundesapiLiveRows) ui.bundesapiLiveRows = new Map();
+                for (const reference of baChanges.removed_references || []) ui.bundesapiLiveRows.delete(reference);
+                for (const job of baChanges.upserts || []) ui.bundesapiLiveRows.set(job.reference || job.refnr, job);
+                if (!ui.baPreviewFrame) {
+                    const runId = ui.currentSearchRunId;
+                    ui.baPreviewFrame = requestAnimationFrame(() => {
+                        ui.baPreviewFrame = null;
+                        if (ui.currentSearchRunId !== runId) return;
+                        const liveRows = [...ui.bundesapiLiveRows.values()];
+                        ui.resultsBox.classList.add("visible");
+                        ui.metaEl.textContent = `${liveRows.length} BundesAPI listings saved so far; details update as they arrive`;
+                        ui.listEl.innerHTML = liveRows.slice(0, 50).map(job => `<div class="job-item"><strong>${escapeHtml(job.title || "")}</strong><div>${escapeHtml(job.company || "")} · ${escapeHtml(job.location || job.city || "")}</div><small>${job.detail_status === "pending" ? "Listing saved — details pending" : "Details saved"}</small></div>`).join("");
+                    });
+                }
+            }
             const pct = Math.max(0, Math.min(100, Math.round(progressData.percent || 0)));
             const stage = progressData.stage || "";
             const found = typeof progressData.found === "number" ? progressData.found : 0;
@@ -502,12 +583,25 @@
                 const lm = progressData.live_metrics;
                 if (ui.metricRaw) ui.metricRaw.textContent = String(lm.raw_scanned || 0);
                 if (ui.metricMatched) ui.metricMatched.textContent = String(lm.accepted || 0);
+                const uniqEl = document.getElementById("mon_kpi_unique");
+                if (uniqEl) uniqEl.textContent = String(lm.unique !== undefined ? lm.unique : (lm.accepted || 0));
                 const rejEl = document.getElementById("mon_kpi_rejected");
                 if (rejEl) rejEl.textContent = String(lm.rejected || 0);
                 const dupEl = document.getElementById("mon_kpi_duplicates");
                 if (dupEl) dupEl.textContent = String(lm.duplicates || 0);
                 const errEl = document.getElementById("mon_kpi_errors");
                 if (errEl) errEl.textContent = String(lm.errors || 0);
+                const covEl = document.getElementById("mon_coverage_notice");
+                if (covEl) {
+                    const warnings = Array.isArray(progressData.coverage_warnings) ? progressData.coverage_warnings : [];
+                    if (warnings.length) {
+                        covEl.hidden = false;
+                        covEl.textContent = "Coverage & Source Limits: " + warnings.join(" • ");
+                    } else {
+                        covEl.hidden = true;
+                        covEl.textContent = "";
+                    }
+                }
                 if (ui.metricSource && lm.active_portal) {
                     const runningNames = (progressData.workers && progressData.workers.active_names) || [];
                     ui.metricSource.textContent = runningNames.length > 1 ? `${runningNames.length} running` : String(lm.active_portal);
@@ -531,12 +625,12 @@
                 if (workerEl) {
                     const parts = [`${running} running`, `${w.queued || 0} queued`, `${w.completed || 0} done`];
                     if (w.failed) parts.push(`${w.failed} failed`);
-                    workerEl.textContent = `Workers (parallel): ${parts.join(" • ")}`;
+                    workerEl.textContent = `Workers (${progressData.execution_mode || "parallel"}): ${parts.join(" • ")}`;
                     workerEl.title = (w.active_names || []).join(", ");
                 }
                 const summaryEl = document.getElementById("mon_pipeline_summary");
                 if (summaryEl) {
-                    summaryEl.textContent = `${finished}/${total} portals finished • ${running} running in parallel`;
+                    summaryEl.textContent = `${finished}/${total} sources finished • ${running} running · ${progressData.execution_mode || "parallel"}`;
                 }
             }
 
@@ -549,13 +643,25 @@
                     failed: "Failed",
                     timeout: "Timed out",
                     skipped: "Skipped",
+                    blocked: "Unavailable",
+                    cancelling: "Stopping…",
+                    cancelled: "Cancelled",
+                };
+                // A source that finished but was cut short (rate limit, inactivity, error)
+                // must never be shown as a full "Completed" run.
+                const partialReasons = {
+                    rate_limited: "Partial • rate limited",
+                    inactivity_timeout: "Partial • timed out",
+                    source_error: "Partial • source error",
+                    source_limit: "Partial • source ceiling",
                 };
                 Object.entries(progressData.portals).forEach(([pKey, pInfo]) => {
                     const state = String(pInfo.state || pInfo.status || "pending").toLowerCase();
+                    const partialLabel = state === "completed" ? partialReasons[String(pInfo.stop_reason || "")] : "";
                     const stateEl = document.querySelector(`[data-portal-state="${pKey}"]`);
                     if (stateEl) {
-                        stateEl.className = `mon-portal-state state-${state}${pInfo.slow && state === "running" ? " is-slow" : ""}`;
-                        let label = stateLabels[state] || state;
+                        stateEl.className = `mon-portal-state state-${partialLabel ? "partial" : state}${pInfo.slow && state === "running" ? " is-slow" : ""}`;
+                        let label = partialLabel || stateLabels[state] || state;
                         if (state === "running") {
                             const secs = Math.round((pInfo.elapsed_ms || 0) / 1000);
                             label = pInfo.slow ? `Slow • ${secs}s` : `Running • ${secs}s`;
@@ -606,8 +712,45 @@
             // 5. Google Maps Live Crawler (Nationwide & Regional)
             if (progressData.google_maps_metrics) {
                 const gm = progressData.google_maps_metrics;
+                const submitted = document.getElementById("mon_gmaps_actual_queries");
+                if (submitted) {
+                    const queriesList = Array.isArray(gm.submitted_queries) ? gm.submitted_queries : [];
+                    const signature = queriesList.join("\n");
+                    if (submitted.dataset.lastQueries !== signature) {
+                        submitted.dataset.lastQueries = signature;
+                        submitted.innerHTML = "";
+                        if (!queriesList.length) {
+                            const empty = document.createElement("span");
+                            empty.className = "mon-gmaps-query-empty";
+                            empty.textContent = "No queries submitted yet.";
+                            submitted.appendChild(empty);
+                        } else {
+                            const frag = document.createDocumentFragment();
+                            queriesList.forEach((qText, idx) => {
+                                const pill = document.createElement("span");
+                                pill.className = "mon-gmaps-query-pill";
+                                const num = document.createElement("span");
+                                num.className = "mon-gmaps-query-idx";
+                                num.textContent = String(idx + 1);
+                                const label = document.createElement("span");
+                                label.textContent = String(qText || "").trim();
+                                pill.appendChild(num);
+                                pill.appendChild(label);
+                                frag.appendChild(pill);
+                            });
+                            submitted.appendChild(frag);
+                        }
+                    }
+                }
+                const queryCount = document.getElementById("mon_gmaps_query_count");
+                if (queryCount) queryCount.textContent = String(gm.queries_submitted || 0);
+                const scraperProgress = document.getElementById("mon_gmaps_scraper_progress");
+                if (scraperProgress) scraperProgress.textContent = `${gm.scraper_stage || "Queued"} · ${gm.queries_submitted || 0} queries submitted · ${gm.companies_found || 0} companies found · ${gm.batch_emails_found || 0} emails in current batch`;
                 const gmCard = document.getElementById("mon_gmaps_monitor");
-                if (gmCard) gmCard.style.display = "block";
+                if (gmCard) {
+                    gmCard.style.display = "block";
+                    gmCard.classList.toggle("is-completed", Boolean(gm.is_completed || gm.resume_status === "completed" || gm.resume_status === "Completed"));
+                }
                 const cityEl = document.getElementById("mon_gmaps_city");
                 if (cityEl) cityEl.textContent = gm.city || "-";
                 const regCurEl = document.getElementById("mon_gmaps_current_region");
@@ -780,6 +923,12 @@
                 }
 
                 // Reset dashboard state for new search
+                const stopSearchBtn = document.getElementById("mon_stop_search_btn");
+                if (stopSearchBtn) {
+                    stopSearchBtn.style.display = "inline-flex";
+                    stopSearchBtn.disabled = false;
+                    stopSearchBtn.textContent = "Stop & download";
+                }
                 startExecutionTimer();
                 initDashboardControls(ui);
                 monLogs = [];
@@ -818,10 +967,16 @@
                 if (ui.loadingEl) {
                     ui.loadingEl.style.display = "none";
                 }
+                const stopSearchBtn = document.getElementById("mon_stop_search_btn");
+                if (stopSearchBtn) {
+                    stopSearchBtn.style.display = "none";
+                    stopSearchBtn.disabled = false;
+                    stopSearchBtn.textContent = "Stop & download";
+                }
                 stopExecutionTimer();
 
                 const titleEl = document.getElementById("search_progress_title_1");
-                if (titleEl) titleEl.textContent = "Search Pipeline Complete";
+                if (titleEl) titleEl.textContent = ui.searchStopped ? "Search Stopped — Partial Results" : "Search Pipeline Complete";
                 const activeTag = document.getElementById("mon_worker_active");
                 if (activeTag) activeTag.textContent = "Worker: Done";
 
@@ -834,6 +989,7 @@
                     }, 4000);
                 }
             }
+            showUnconfirmedBackendProgress();
         }
 
         function getJobMethodCategory(job) {
@@ -855,6 +1011,8 @@
         }
 
         function renderResults(ui, data) {
+            if (ui.baPreviewFrame) cancelAnimationFrame(ui.baPreviewFrame);
+            ui.baPreviewFrame = null;
             ui.resultsBox.classList.add("visible");
             ui.errorEl.style.display = "none";
             ui.lastJobs = Array.isArray(data.jobs) ? data.jobs : [];
@@ -862,9 +1020,17 @@
             const total = Number(data.total || ui.lastJobs.length || 0);
             const publishedSince = publishedSinceLabel(data.published_since || "all");
             let metaText = `${total} matching positions found | Veröffentlicht seit: ${publishedSince}`;
+            if (data.selected_sources || data.audit?.selected_sources) {
+                const potential = ui.lastJobs.filter(job => job.opportunity_type === "POTENTIAL_EMPLOYER").length;
+                metaText = `${total - potential} published vacancies · ${potential} potential employers`;
+            }
             if (data.audit && data.audit.raw_total) {
                 metaText = `${total} matching positions from ${data.audit.raw_total} geprüften Angeboten | Veröffentlicht seit: ${publishedSince}`;
             }
+            const pendingContacts = ui.lastJobs.filter(job => job.opportunity_type !== "POTENTIAL_EMPLOYER" &&
+                !job.email && job.email_extracted === false && !job.extraction_method &&
+                ["", "pending", "not_started"].includes(String(job.extraction_status || "").toLowerCase())).length;
+            if (pendingContacts) metaText += ` · ${pendingContacts} listings await contact extraction`;
             ui.metaEl.textContent = metaText;
 
             const isUi1 = ui === searchUi1;
@@ -995,6 +1161,8 @@
                     sourceClass = "source-ihk";
                 } else if (sourceLower.includes("ausbildung")) {
                     sourceClass = "source-ausbildung-de";
+                } else if (sourceLower.includes("linkedin")) {
+                    sourceClass = "source-linkedin";
                 } else if (sourceLower.includes("maps") || sourceLower.includes("google")) {
                     sourceClass = "source-google-maps";
                 }
@@ -1042,6 +1210,8 @@
                     oppBadge = `<span class="job-contact-pill" style="background:#ecfdf5; color:#065f46; border:1px solid #a7f3d0;" title="Verifizierte aktive Ausschreibung auf Unternehmenswebsite">✓ Confirmed Vacancy</span>`;
                 } else if (isPotential) {
                     oppBadge = `<span class="job-contact-pill" style="background:#eff6ff; color:#1e40af; border:1px solid #bfdbfe;" title="Relevanter potenzieller Ausbildungsbetrieb für Initiativbewerbungen">★ Potential Employer</span>`;
+                } else if (job.opportunity_type === "PUBLISHED_VACANCY") {
+                    oppBadge = `<span class="job-contact-pill">Published Vacancy</span>`;
                 }
 
                 let catBadge = "";
@@ -1173,6 +1343,8 @@
                     platformClass = "platform-aubi-plus";
                 } else if (pLower.includes("ihk")) {
                     platformClass = "platform-ihk";
+                } else if (pLower.includes("linkedin")) {
+                    platformClass = "platform-linkedin";
                 } else if (pLower.includes("maps")) {
                     platformClass = "platform-google-maps";
                 }
@@ -2654,9 +2826,16 @@
         }
 
         async function runInlineSearch(ui) {
+            if (window.JobScoutBackend && !await window.JobScoutBackend.check()) {
+                showError(ui, "Backend Offline — search cannot start until the backend reconnects.");
+                return;
+            }
+            try { await sourceSelector.ready; } catch (error) { showError(ui, error.message); return; }
+            const selectedSources = sourceSelector.selected();
+            if (!selectedSources.length) { showError(ui, "Select at least one source to start a search."); return; }
             const keyword = ui.keywordEl.value.trim();
             const location = ui.locationEl.value.trim();
-            const publishedSince = ui.publishedSinceEl.value;
+            const publishedSince = ui.publishedSinceEl ? ui.publishedSinceEl.value : "all";
             const source = ui.sourceEl ? ui.sourceEl.value : "all";
             const modeInput = ui.form ? ui.form.querySelector('input[name="mode"]:checked') : document.querySelector('input[name="mode"]:checked');
             const mode = modeInput ? modeInput.value : "ausbildung";
@@ -2666,6 +2845,16 @@
             if (!keyword) {
                 showError(ui, "Bitte ein Stichwort eingeben.");
                 return;
+            }
+
+            // Resolve a changed profession before reading the selected Maps categories.
+            if (selectedSources.includes("google_maps") && ui.keywordEl.id === "keyword" && classifiedKeyword !== keyword) {
+                clearTimeout(classifyDebounceTimer);
+                await triggerProfessionClassification(true);
+                if (classifiedKeyword !== keyword) {
+                    showError(ui, "Employer categories could not be resolved. Please retry.");
+                    return;
+                }
             }
 
             if (ui.currentEventSource) {
@@ -2689,6 +2878,11 @@
 
             const searchRunId = "run_" + Date.now() + "_" + Math.random().toString(36).substring(2, 9);
             ui.currentSearchRunId = searchRunId;
+            if (ui.baPreviewFrame) cancelAnimationFrame(ui.baPreviewFrame);
+            ui.baPreviewFrame = null;
+            ui.bundesapiLiveRows = new Map();
+            ui.searchStopped = false;
+            sourceSelector.setRun(searchRunId, selectedSources);
 
             saveIndexState();
             setLoading(ui, true);
@@ -2710,6 +2904,9 @@
                 search_scope: searchScope,
                 auto_categories: autoCategories,
                 custom_categories: customCategories,
+                sources: JSON.stringify(selectedSources),
+                source_settings: JSON.stringify(sourceSelector.settings()),
+                execution_mode: sourceSelector.execution(),
             });
 
             let searchCompleted = false;
@@ -2721,6 +2918,12 @@
                 ui.currentEventSource = evtSource;
 
                 await new Promise((resolve, reject) => {
+                    async function reportStreamFailure(message) {
+                        const online = await (window.JobScoutBackend?.streamDisconnected() ?? Promise.resolve(true));
+                        const error = new Error(online ? message + " — backend is online" : "Backend Offline — search status unavailable");
+                        error.fatal = !online;
+                        reject(error);
+                    }
                     // Inactivity watchdog: the backend emits a heartbeat every ~2s while portals run,
                     // so only a silent stream (server gone / network dead) is treated as a failure.
                     // A long but alive search is never cut off.
@@ -2732,13 +2935,12 @@
                             evtSource.close();
                             if (ui.currentEventSource === evtSource) ui.currentEventSource = null;
                             if (!searchCompleted) {
-                                const err = new Error("Live stream stalled: no data from server for 90s");
-                                err.fatal = true;
-                                reject(err);
+                                reportStreamFailure("Live stream stalled: no data from server for 90s");
                             }
                         }, STREAM_IDLE_LIMIT_MS);
                     };
                     armWatchdog();
+                    evtSource.addEventListener("open", () => window.JobScoutBackend?.streamConnected());
                     evtSource.addEventListener("start", armWatchdog);
 
                     evtSource.addEventListener("progress", (e) => {
@@ -2795,7 +2997,7 @@
                             reject(err);
                             return;
                         }
-                        reject(new Error("Stream connection failed"));
+                        reportStreamFailure("Live stream connection interrupted");
                     });
                 });
             } catch (streamError) {
@@ -2816,8 +3018,10 @@
                     const simInterval = null;
 
                     try {
-                        const response = await fetch(`/api/search?${params.toString()}`);
-                        const data = await response.json();
+                        const recovered = await sourceSelector.recover(searchRunId);
+                        if (ui.searchGeneration !== currentGen) return;
+                        const response = recovered ? { ok: true } : await fetch(`/api/search?${params.toString()}`);
+                        const data = recovered || await response.json();
                         clearInterval(simInterval);
                         if (ui.searchGeneration !== currentGen) return;
 
@@ -2846,6 +3050,7 @@
             } finally {
                 if (ui.searchGeneration === currentGen) {
                     setLoading(ui, false);
+                    window.JobScoutBackend?.streamIdle();
                 }
             }
         }
@@ -3398,6 +3603,9 @@
         let allCategoriesList = [];
         const disabledCategoriesSet = new Set();
         let classifyDebounceTimer = null;
+        let classificationVersion = 0;
+        let previewVersion = 0;
+        let classifiedKeyword = "";
 
         if (toggleCustomBtn && customDrawer) {
             toggleCustomBtn.addEventListener("click", () => {
@@ -3411,13 +3619,13 @@
 
         function addCustomCategoryAction() {
             if (!newCustomInput) return;
-            const val = newCustomInput.value.trim();
+            const val = newCustomInput.value.trim().replace(/\s+/g, " ");
             if (!val) return;
             if (!allCategoriesList.some(c => c.toLowerCase() === val.toLowerCase())) {
                 allCategoriesList.push(val);
                 disabledCategoriesSet.delete(val);
                 activeCategoriesList = allCategoriesList.filter(c => !disabledCategoriesSet.has(c));
-                if (customCategoriesInput) customCategoriesInput.value = activeCategoriesList.join(", ");
+                if (customCategoriesInput) customCategoriesInput.value = JSON.stringify(activeCategoriesList);
                 renderCategoryChips();
                 updateSearchTermsPreview();
             }
@@ -3442,7 +3650,7 @@
                 allCategoriesList = [...defaultCategoriesList];
                 disabledCategoriesSet.clear();
                 activeCategoriesList = [...defaultCategoriesList];
-                if (customCategoriesInput) customCategoriesInput.value = activeCategoriesList.join(", ");
+                if (customCategoriesInput) customCategoriesInput.value = JSON.stringify(activeCategoriesList);
                 renderCategoryChips();
                 updateSearchTermsPreview();
             });
@@ -3500,7 +3708,7 @@
                     allCategoriesList.splice(idx, 1);
                     disabledCategoriesSet.delete(cat);
                     activeCategoriesList = allCategoriesList.filter(c => !disabledCategoriesSet.has(c));
-                    if (customCategoriesInput) customCategoriesInput.value = activeCategoriesList.join(", ");
+                    if (customCategoriesInput) customCategoriesInput.value = JSON.stringify(activeCategoriesList);
                     renderCategoryChips();
                     updateSearchTermsPreview();
                 });
@@ -3513,7 +3721,7 @@
                         disabledCategoriesSet.add(cat);
                     }
                     activeCategoriesList = allCategoriesList.filter(c => !disabledCategoriesSet.has(c));
-                    if (customCategoriesInput) customCategoriesInput.value = activeCategoriesList.join(", ");
+                    if (customCategoriesInput) customCategoriesInput.value = JSON.stringify(activeCategoriesList);
                     renderCategoryChips();
                     updateSearchTermsPreview();
                 });
@@ -3531,19 +3739,29 @@
 
             activeCategoriesList = allCategoriesList.filter(c => !disabledCategoriesSet.has(c));
             if (customCategoriesInput) {
-                customCategoriesInput.value = activeCategoriesList.join(", ");
+                customCategoriesInput.value = JSON.stringify(activeCategoriesList);
             }
         }
 
-        function updateSearchTermsPreview() {
+        async function updateSearchTermsPreview() {
             if (!profSearchTermsPreview) return;
-            if (activeCategoriesList.length) {
-                const loc = document.getElementById("location") ? document.getElementById("location").value.trim() : "";
-                const locSuffix = loc ? ` ${loc}` : "";
-                const terms = activeCategoriesList.map(c => `"${c}${locSuffix}"`).join(", ");
-                profSearchTermsPreview.textContent = terms;
-            } else {
+            const version = ++previewVersion;
+            if (!activeCategoriesList.length) {
                 profSearchTermsPreview.textContent = "No specific category queries active.";
+                return;
+            }
+            const keyword = document.getElementById("keyword").value.trim();
+            const location = document.getElementById("location").value.trim();
+            profSearchTermsPreview.textContent = "Preparing search queries…";
+            try {
+                const params = new URLSearchParams({ keyword, location, custom_categories: JSON.stringify(activeCategoriesList) });
+                const response = await fetch(`/api/profession/classify?${params}`);
+                if (!response.ok) throw new Error("Could not load query preview");
+                const data = await response.json();
+                if (version !== previewVersion) return;
+                profSearchTermsPreview.textContent = (data.search_queries || []).map(q => q.query).join("\n");
+            } catch (error) {
+                if (version === previewVersion) profSearchTermsPreview.textContent = error.message;
             }
         }
 
@@ -3552,6 +3770,7 @@
             if (!kwInput) return;
             const rawVal = kwInput.value.trim();
             const locVal = document.getElementById("location") ? document.getElementById("location").value.trim() : "";
+            const version = ++classificationVersion;
 
             if (!rawVal || rawVal.length < 3) {
                 if (profRecognizedName) profRecognizedName.textContent = "Ready for input...";
@@ -3575,10 +3794,12 @@
                 const res = await fetch(`/api/profession/classify?keyword=${encodeURIComponent(rawVal)}&location=${encodeURIComponent(locVal)}`);
                 if (!res.ok) throw new Error("Classification failed");
                 const data = await res.json();
+                if (version !== classificationVersion || kwInput.value.trim() !== rawVal) return;
                 
                 const norm = data.normalized_profession || rawVal;
                 const sector = data.sector || "General";
-                const cats = (data.employer_categories || []).map(c => c.category || c.search_term);
+                const cats = (data.employer_categories || []).map(c => c.search_term || c.category);
+                classifiedKeyword = rawVal;
                 
                 if (profRecognizedName) profRecognizedName.textContent = norm;
                 if (profSectorName) profSectorName.textContent = sector;
@@ -3621,6 +3842,10 @@
         const mainKwInput = document.getElementById("keyword");
         if (mainKwInput) {
             mainKwInput.addEventListener("input", () => {
+                classificationVersion++;
+                previewVersion++;
+                classifiedKeyword = "";
+                if (customCategoriesInput) customCategoriesInput.value = "";
                 clearTimeout(classifyDebounceTimer);
                 classifyDebounceTimer = setTimeout(() => {
                     triggerProfessionClassification();
@@ -3631,10 +3856,7 @@
         const mainLocInput = document.getElementById("location");
         if (mainLocInput) {
             mainLocInput.addEventListener("input", () => {
-                clearTimeout(classifyDebounceTimer);
-                classifyDebounceTimer = setTimeout(() => {
-                    triggerProfessionClassification();
-                }, 500);
+                updateSearchTermsPreview();
             });
         }
 
@@ -3882,8 +4104,9 @@
             show() {
                 const url = new URL(window.location.href);
                 const requested = url.pathname === "/google-maps" ? "google_maps" : url.searchParams.get("source");
-                if (srcElInit && ["all", "job_portals", "google_maps"].includes(requested)) {
+                if (srcElInit && ["all", "job_portals", "linkedin", "google_maps"].includes(requested)) {
                     srcElInit.value = requested;
+                    sourceSelector.ready.then(() => sourceSelector.applyPreset(requested));
                 }
                 handleSearchSourceChange();
             },

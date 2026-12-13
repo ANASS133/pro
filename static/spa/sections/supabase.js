@@ -1190,11 +1190,11 @@
             }
 
             try {
-                const res = await fetch("/api/ausbildungen/files");
+                const res = await fetch("/api/ausbildungen/files?only_scraped=true");
                 if (res.ok) {
                     const data = await res.json();
                     if (data.success && Array.isArray(data.files)) {
-                        cachedDatasets = data.files;
+                        cachedDatasets = data.files.filter(f => f && f.scraped !== false);
                         datasetsLoaded = true;
                         lastDatasetFetchTime = now;
                         updateAllDatasetBadges();

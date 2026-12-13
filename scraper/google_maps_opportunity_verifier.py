@@ -243,7 +243,7 @@ class GoogleMapsOpportunityVerifier:
                 "Accept-Language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7,fr;q=0.6",
             }
         )
-        self.session.verify = False
+        self.session.verify = True
         import urllib3
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 

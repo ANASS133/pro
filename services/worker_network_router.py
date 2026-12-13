@@ -12,9 +12,8 @@ import json
 import zipfile
 import tempfile
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -243,21 +242,6 @@ class WorkerNetworkProfile:
     def get_sanitized_proxy_url(self) -> Optional[str]:
         """Return proxy URL with credentials masked."""
         return redact_proxy_url(self.proxy_url)
-
-    def get_selenium_proxy_server(self) -> Optional[str]:
-        """
-        Return standard host:port string for Selenium --proxy-server flag.
-        e.g. 'http://192.168.1.1:8080' or 'socks5://192.168.1.1:1080'.
-        Never includes username or password.
-        """
-        parsed = parse_proxy_components(self.proxy_url)
-        if not parsed:
-            return None
-        scheme = parsed["scheme"]
-        # Normalize socks5 schemes for Chromium
-        if scheme in ("socks5h", "socks5"):
-            scheme = "socks5"
-        return f"{scheme}://{parsed['host']}:{parsed['port']}"
 
     def get_credentials(self) -> Optional[Tuple[str, str]]:
         """Return (username, password) tuple if credentials are present, else None."""

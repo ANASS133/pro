@@ -3,13 +3,19 @@ import unittest
 from pathlib import Path
 import pandas as pd
 
-from app import app, AUTO_EXTRACTION_EXPORT_DIR, _list_auto_extraction_export_files, _invalidate_export_files_cache
+import app as _app_module
+from app import app, _list_auto_extraction_export_files, _invalidate_export_files_cache
+
+
+def _export_dir():
+    # Resolved at call time so the conftest isolation (tmp export folder) applies.
+    return _app_module.AUTO_EXTRACTION_EXPORT_DIR
 
 
 class TestAusbildungenDeletion(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
-        AUTO_EXTRACTION_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+        _export_dir().mkdir(parents=True, exist_ok=True)
         self.created_temp_files = []
 
     def tearDown(self):
@@ -23,7 +29,7 @@ class TestAusbildungenDeletion(unittest.TestCase):
         _invalidate_export_files_cache()
 
     def _create_temp_dataset(self, filename: str, rows=2) -> Path:
-        target = AUTO_EXTRACTION_EXPORT_DIR / filename
+        target = _export_dir() / filename
         data = [
             {"title": f"Dev {i}", "company": f"Corp {i}", "email": f"corp{i}@test.de", "location": "Berlin"}
             for i in range(rows)
@@ -86,8 +92,9 @@ class TestAusbildungenDeletion(unittest.TestCase):
             app_module._get_running_ausbildungen_update_for_file = orig_get_job
 
     def test_merge_with_delete_sources_invalidates_cache(self):
-        f1 = self._create_temp_dataset("test_merge_src_1.xlsx", rows=2)
-        f2 = self._create_temp_dataset("test_merge_src_2.xlsx", rows=2)
+        # Merging is only allowed between files of the same profession.
+        f1 = self._create_temp_dataset("20990101_000001_ausbildung_als_koch.xlsx", rows=2)
+        f2 = self._create_temp_dataset("20990101_000002_ausbildung_als_koch.xlsx", rows=2)
 
         # Warm cache
         _list_auto_extraction_export_files()
@@ -95,14 +102,13 @@ class TestAusbildungenDeletion(unittest.TestCase):
         resp = self.client.post("/api/ausbildungen/merge", json={
             "filenames": [f1.name, f2.name],
             "delete_sources": True,
-            "output_name": "test_merged_output.xlsx"
         })
         self.assertEqual(resp.status_code, 200)
         data = resp.get_json()
         self.assertTrue(data.get("success"))
         merged_filename = data.get("merged_filename")
         self.assertIsNotNone(merged_filename)
-        merged_path = AUTO_EXTRACTION_EXPORT_DIR / merged_filename
+        merged_path = _export_dir() / merged_filename
         self.created_temp_files.append(merged_path)
 
         # Verify sources are gone

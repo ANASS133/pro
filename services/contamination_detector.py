@@ -25,12 +25,11 @@ Responsibilities:
 import logging
 import re
 from collections import defaultdict
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from services.data_validator import (
     GENERIC_PORTAL_ROOTS,
-    is_advice_or_generic_page,
     sanitize_contact_person,
     validate_application_url,
     validate_form_link,
@@ -39,7 +38,6 @@ from services.data_validator import (
 from services.employer_cache import (
     INVALID_COMPANY_NAMES,
     PORTAL_DOMAINS,
-    SHORTENER_DOMAINS,
     is_portal_domain,
     is_shortener_domain,
     normalize_company_identity,
@@ -373,21 +371,33 @@ def attach_contact_provenance(
         record.setdefault("phone_source", "")
 
     # 3. Validate contact person + provenance
-    cp_val = str(record.get("contact_person") or record.get("arbeitsgeber") or "").strip()
+    # Legacy rows stored the contact person in "arbeitsgeber"; rows that went through
+    # services.contact_quality keep the employer name there instead and must not be read
+    # (or overwritten) as a person.
+    legacy_arbeitsgeber = not record.get("contact_quality_version")
+    raw_ag = str(record.get("arbeitsgeber") or "").strip()
+    company_name = str(record.get("company") or record.get("firma") or "").strip()
+    fallback_cp = raw_ag if legacy_arbeitsgeber and raw_ag and raw_ag != company_name else ""
+    cp_val = str(record.get("contact_person") or fallback_cp or "").strip()
+
+    def _set_ag(value: str) -> None:
+        if legacy_arbeitsgeber:
+            record["arbeitsgeber"] = value
+
     if cp_val:
         cp_ok, clean_cp, _ = sanitize_contact_person(cp_val)
         if not cp_ok:
             record["contact_person"] = ""
-            record["arbeitsgeber"] = ""
+            _set_ag("")
             record["contact_person_verified"] = False
         else:
             record["contact_person"] = clean_cp
-            record["arbeitsgeber"] = clean_cp
+            _set_ag(clean_cp)
             record["contact_person_verified"] = True if contact_person_verified is None else bool(contact_person_verified)
             record["contact_person_source"] = contact_person_source or record.get("contact_person_source") or listing_url
     else:
         record["contact_person"] = ""
-        record["arbeitsgeber"] = ""
+        _set_ag("")
         record["contact_person_verified"] = False
         record.setdefault("contact_person_source", "")
 
@@ -661,7 +671,8 @@ def detect_and_clean_cross_employer_contamination(
                     rec["phone_verified"] = False
                 elif field == "contact_person":
                     rec["contact_person"] = ""
-                    rec["arbeitsgeber"] = ""
+                    if not rec.get("contact_quality_version"):
+                        rec["arbeitsgeber"] = ""
                     rec["contact_person_verified"] = False
 
                 rec["validation_status"] = "rejected_contamination"

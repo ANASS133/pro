@@ -257,7 +257,7 @@
                     Auto-Extraktion (TrueCAPTCHA API)
                 </button>
             </form>
-            <a href="/api/search/download?filter=all" class="job-link" style="background: #10b981; color: #fff; text-decoration: none;">
+            <a href="{{ url_for('search.api_search_download', search_run_id=search_run_id, filter='all') }}" class="job-link" style="background: #10b981; color: #fff; text-decoration: none;">
                 📊 Als Excel herunterladen
             </a>
         </div>

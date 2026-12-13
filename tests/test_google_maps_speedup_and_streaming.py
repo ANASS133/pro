@@ -4,60 +4,37 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from scraper.google_maps_ausbildung_verifier import GoogleMapsAusbildungVerifier
-from scraper.overpass_scraper import OverpassBusinessScraper
+from services.gosom_maps_scraper import GosomMapsScraper, build_german_queries, parse_gosom_record
 
 
-# ---------------------------------------------------------------------------
-# Priority 1: Consolidate Overpass Queries
-# ---------------------------------------------------------------------------
-
-def test_overpass_consolidated_query_generation():
-    scraper = OverpassBusinessScraper()
-    query = scraper.build_query(
-        city="Berlin",
-        categories=["handwerk", "it", "office"],
-        limit=15,
+def test_gosom_consolidated_query_generation():
+    queries = build_german_queries(
+        profession="Ausbildung als Koch",
+        location="Berlin",
+        custom_categories=["Restaurant", "Hotel", "Catering"],
+        max_terms=3,
+        max_cities=1,
     )
-
-    assert "[out:json]" in query
-    assert 'area["name"="Berlin"]' in query
-    # Tags from handwerk and it should be present in a single query union
-    assert "node['craft']" in query
-    assert "node['office'='it']" in query or "node['office']" in query
-    assert "out body 15;" in query
+    assert len(queries) == 3
+    assert all("Berlin" in q["query"] for q in queries)
 
 
-def test_overpass_search_businesses_passes_categories():
-    scraper = OverpassBusinessScraper()
-
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {
-        "elements": [
-            {
-                "tags": {
-                    "name": "Bau & IT Partner GmbH",
-                    "website": "https://bau-it-berlin.de",
-                }
-            }
-        ]
-    }
-
-    with patch.object(scraper.session, "post", return_value=mock_resp) as mock_post:
-        results = scraper.search_businesses(
-            city="Berlin",
-            categories=["Bauunternehmen", "Ingenieurbüros"],
-            limit=15,
-        )
-
-        assert len(results) == 1
-        assert results[0]["name"] == "Bau & IT Partner GmbH"
-        assert results[0]["website"] == "https://bau-it-berlin.de"
-
-        # Verify only 1 HTTP request was made to Overpass
-        assert mock_post.call_count == 1
-        post_data = mock_post.call_args[1].get("data", {}).get("data", "")
-        assert 'area["name"="Berlin"]' in post_data
+def test_gosom_search_businesses_parses_records():
+    rec = parse_gosom_record(
+        {
+            "title": "Bau & IT Partner GmbH",
+            "web_site": "https://bau-it-berlin.de",
+            "address": "Friedrichstraße 10, 10117 Berlin",
+            "emails": ["info@bau-it-berlin.de", "karriere@bau-it-berlin.de"],
+            "phone": "+49 30 123456",
+        },
+        default_city="Berlin",
+    )
+    assert rec is not None
+    assert rec["name"] == "Bau & IT Partner GmbH"
+    assert rec["website"] == "https://bau-it-berlin.de"
+    assert rec["email"] == "karriere@bau-it-berlin.de"
+    assert rec["city"] == "Berlin"
 
 
 # ---------------------------------------------------------------------------

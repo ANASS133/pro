@@ -14,23 +14,18 @@ import logging
 import re
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import requests
 from bs4 import BeautifulSoup
 from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from scraper.application_form_discovery import ApplicationFormDiscovery, normalize_job_opportunity_row
+from scraper.application_form_discovery import normalize_job_opportunity_row
 from scraper.cookie_handler import accept_cookies
-from services.application_url_validator import (
-    ApplicationDestinationType,
-    classify_and_validate_destination,
-)
+from services.application_url_validator import classify_and_validate_destination
 from services.contamination_detector import attach_contact_provenance
 from services.data_validator import validate_phone_number, sanitize_contact_person
-from services.employer_cache import is_shortener_domain
 
 logger = logging.getLogger(__name__)
 

@@ -1516,7 +1516,7 @@ def filter_and_deduplicate_jobs(
     """
     filtered: List[Dict] = []
     seen_keys: Set[str] = set()
-    seen_jobs: Dict[str, Dict] = {}
+    seen_jobs: Dict[str, List[Dict]] = {}
 
     raw_total = len(jobs)
     raw_by_source: Dict[str, int] = {}
@@ -1694,18 +1694,12 @@ def filter_and_deduplicate_jobs(
             job["application_category"] = wf["category"]
             job["application_category_name"] = wf["category_name"]
 
-        # 5. Cross-portal Deduplication key
-        comp_norm = re.sub(r"[^a-zA-Z0-9]+", "", str(job.get("company") or "").lower())
-        title_norm = re.sub(r"[^a-zA-Z0-9]+", "", str(job.get("title") or "").lower())
-        city_norm = re.sub(r"[^a-zA-Z0-9]+", "", str(job.get("city") or "").lower())
-
-        if comp_norm and title_norm:
-            dedupe_key = f"{comp_norm}|{title_norm}|{city_norm}"
-        else:
-            dedupe_key = str(job.get("reference") or job.get("url") or id(job))
-
-        if dedupe_key in seen_keys:
-            orig = seen_jobs.get(dedupe_key, {})
+        # Use the same conservative vacancy identities as the run/export pipeline.
+        from services.vacancy_identity import identities, _can_merge, merge_vacancies
+        dedupe_keys = identities(job)
+        orig = next((candidate for key in dedupe_keys for candidate in seen_jobs.get(key, [])
+                     if _can_merge(candidate, job)), None)
+        if orig is not None:
             orig_src = orig.get("source", "anderes Portal")
             per_source_stats[src]["rejected_duplicate"] += 1
             exclusions.append({
@@ -1717,10 +1711,16 @@ def filter_and_deduplicate_jobs(
                 "duplicate_of": f"{orig.get('title')} ({orig_src})",
                 "reason": f"Cross-Portal Duplikat von '{orig.get('title')}' bei '{orig.get('company')}' ({orig_src})",
             })
+            enriched = merge_vacancies([orig], [job], only_primary=True)[0]
+            orig.clear()
+            orig.update(enriched)
+            for key in dedupe_keys:
+                if not any(orig is row for row in seen_jobs.get(key, [])):
+                    seen_jobs.setdefault(key, []).append(orig)
             continue
 
-        seen_keys.add(dedupe_key)
-        seen_jobs[dedupe_key] = job
+        for key in dedupe_keys:
+            seen_jobs.setdefault(key, []).append(job)
 
         filtered_by_source[src] = filtered_by_source.get(src, 0) + 1
         per_source_stats[src]["valid"] += 1

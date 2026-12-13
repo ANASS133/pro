@@ -4,24 +4,28 @@ Executes concurrent job discovery across Arbeitsagentur, Ausbildung.de, Azubiyo,
 AUBI-plus, IHK, and verified Google Maps employers with real-time instrumentation.
 """
 
-import copy
 import logging
 import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from scraper.enhanced_api_scraper import EnhancedJobScraper
 from scraper.ausbildung_de_scraper import AusbildungDeScraper
 from scraper.azubiyo_scraper import AzubiyoScraper
 from scraper.aubi_plus_scraper import AubiPlusScraper
 from scraper.ihk_scraper import IhkScraper
-from scraper.overpass_scraper import OverpassBusinessScraper
-overpass_scraper = OverpassBusinessScraper()
 from scraper.google_maps_ausbildung_verifier import GoogleMapsAusbildungVerifier
+from services.gosom_maps_scraper import (
+    GosomMapsScraper,
+    clamp_concurrency,
+    clamp_depth,
+    get_default_concurrency,
+    get_profession_search_terms,
+)
 from scraper.search_filter_engine import (
     filter_and_deduplicate_jobs,
     filter_and_deduplicate_jobs_with_audit,
@@ -29,12 +33,7 @@ from scraper.search_filter_engine import (
 from services.profession_intelligence import profession_intelligence
 from services.geographic_batching import geographic_batching
 from services.geographic_checkpoint_manager import geographic_checkpoint_manager
-from services.search_state import (
-    DEFAULT_MAX_JOBS,
-    search_cache,
-    _normalize_published_since,
-    _published_since_to_days,
-)
+from services.search_state import search_cache
 
 logger = logging.getLogger(__name__)
 
@@ -63,13 +62,25 @@ def _fetch_combined_jobs(
     source: str = "all",
     mode: str = "ausbildung",
     radius: Optional[Union[int, str]] = None,
-    max_jobs: int = DEFAULT_MAX_JOBS,
+    max_jobs: Optional[int] = None,
     published_since_days: Optional[int] = None,
     progress_callback: Optional[Any] = None,
     return_audit: bool = False,
     search_scope: str = "both",
     auto_categories: bool = True,
     custom_categories: Optional[Union[List[str], str]] = None,
+    gmaps_concurrency: Optional[int] = None,
+    gmaps_depth: int = 1,
+    resume_checkpoint_id: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+    linkedin_results_wanted: Optional[int] = None,
+    linkedin_fetch_description: bool = True,
+    linkedin_crawl_emails: bool = False,  # contact extraction runs separately (Auto-Extract)
+    sources: Optional[List[str]] = None,
+    source_settings: Optional[Dict[str, Any]] = None,
+    execution_mode: str = "parallel",
+    search_run_id: Optional[str] = None,
+    _source_options: Optional[Dict[str, Any]] = None,
 ) -> Union[List[Dict], Tuple[List[Dict], Dict[str, Any]]]:
     """Fetches jobs from enabled scrapers with real-time multi-portal instrumentation and audit metrics."""
     from scraper.search_filter_engine import (
@@ -77,6 +88,25 @@ def _fetch_combined_jobs(
         filter_and_deduplicate_jobs_with_audit,
     )
 
+    if sources is not None:
+        from services.multi_source_search import execute_sources
+        base = dict(keyword=keyword, location=location, mode=mode, radius=radius,
+                    search_scope=search_scope, auto_categories=auto_categories, custom_categories=custom_categories,
+                    gmaps_depth=gmaps_depth, linkedin_fetch_description=linkedin_fetch_description,
+                    linkedin_crawl_emails=linkedin_crawl_emails)
+
+        def run_one(key, config, event, progress, params):
+            return _fetch_combined_jobs(**params, source="bundesapi" if key == "arbeitsagentur" else key,
+                max_jobs=config["limit"], published_since_days=config.get("publication_days"),
+                gmaps_concurrency=config["concurrency"] if key == "google_maps" else None,
+                linkedin_results_wanted=config["limit"] if key == "linkedin" else None,
+                progress_callback=progress, cancel_event=event, return_audit=True, _source_options=config)
+
+        rows, audit = execute_sources(sources, source_settings, execution_mode, base, run_one,
+                                     progress_callback, cancel_event, search_run_id)
+        return (rows, audit) if return_audit else rows
+
+    _source_options = _source_options or {}
     # 0. Intelligent Profession Classification & Geographic Target Resolution
     prof_info = profession_intelligence.classify_profession(keyword)
     search_cache["profession_intelligence"] = prof_info
@@ -101,6 +131,7 @@ def _fetch_combined_jobs(
     is_all = source_clean in {"all", "all_with_maps", "all_sources"}
     has_portals = is_all or source_clean in {"job_portals", "jobboersen", "jobbörsen", "portals"}
     has_gmaps = is_all or source_clean in {"google_maps", "google-maps", "maps"}
+    has_linkedin = is_all or has_portals or source_clean in {"linkedin", "linkedin_jobspy", "jobspy"}
 
     # Scraper Monitoring Dashboard Tracker (thread-safe; portals run concurrently)
     import copy as _copy
@@ -112,12 +143,12 @@ def _fetch_combined_jobs(
     except (TypeError, ValueError):
         _portal_soft_timeout = 45
     try:
-        _portal_hard_timeout = max(_portal_soft_timeout + 5, int(os.environ.get("PORTAL_TIMEOUT_SECONDS", "150")))
+        _portal_inactivity_timeout = max(_portal_soft_timeout + 5, int(os.environ.get("PORTAL_INACTIVITY_TIMEOUT_SECONDS", os.environ.get("PORTAL_TIMEOUT_SECONDS", "120"))))
     except (TypeError, ValueError):
-        _portal_hard_timeout = 150
-    # Google Maps crawls many company websites, so it gets a larger budget.
+        _portal_inactivity_timeout = 120
+    # Google Maps crawls many company websites, so it gets a larger inactivity window.
     _portal_timeouts = {
-        "google_maps": (_portal_soft_timeout * 2, int(_portal_hard_timeout * 1.6)),
+        "google_maps": (_portal_soft_timeout * 2, int(_portal_inactivity_timeout * 1.5)),
     }
 
     _secret_re = _re.compile(
@@ -138,16 +169,21 @@ def _fetch_combined_jobs(
             self.start_time = time.time()
             self.log_counter = 0
             portal_defs = [
-                ("arbeitsagentur", "Arbeitsagentur", "https://rest.arbeitsagentur.de/opensearch/anti-robot/jobs"),
+                ("arbeitsagentur", "Arbeitsagentur", "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs"),
+                ("arbeitsagentur_scraper", "Arbeitsagentur (Original Scraper)", "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs"),
                 ("ausbildung_de", "Ausbildung.de", "https://www.ausbildung.de/suche/"),
                 ("azubiyo", "Azubiyo", "https://www.azubiyo.de/ausbildungsplaetze/"),
                 ("aubi_plus", "AUBI-plus", "https://www.aubi-plus.de/suchmaschine/"),
                 ("ihk", "IHK Lehrstellenbörse", "https://www.lehrstellen-boerse.de/"),
-                ("google_maps", "Google Maps", "https://overpass-api.de/api/interpreter"),
+                ("linkedin", "LinkedIn (JobSpy)", "https://www.linkedin.com/jobs/search/"),
+                ("google_maps", "Google Maps", "https://www.google.com/maps"),
             ]
             self.portals = {}
             for key, name, url in portal_defs:
-                soft, hard = _portal_timeouts.get(key, (_portal_soft_timeout, _portal_hard_timeout))
+                soft, inactivity = _portal_timeouts.get(key, (_portal_soft_timeout, _portal_inactivity_timeout))
+                if _source_options:
+                    inactivity = _source_options.get("inactivity_timeout") or _source_options.get("timeout") or inactivity
+                    soft = min(soft, inactivity / 2)
                 self.portals[key] = {
                     "key": key,
                     "name": name,
@@ -164,7 +200,11 @@ def _fetch_combined_jobs(
                     "elapsed_ms": 0,
                     "slow": False,
                     "soft_timeout_s": soft,
-                    "timeout_s": hard,
+                    "inactivity_timeout_s": inactivity,
+                    "timeout_s": inactivity,
+                    "last_activity": time.time(),
+                    "stop_reason": "",
+                    "coverage_note": "",
                     "current_task": "Queued in pipeline",
                     "rejection_reasons": {},
                     "discovered_items": [],
@@ -190,11 +230,11 @@ def _fetch_combined_jobs(
                 "active": 0,
                 "running": 0,
                 "active_names": [],
-                "queued": 6,
+                "queued": len(portal_defs),
                 "completed": 0,
                 "failed": 0,
                 "timed_out": 0,
-                "total": 6,
+                "total": len(portal_defs),
                 "finished": 0,
                 "parallel": True,
             }
@@ -210,6 +250,8 @@ def _fetch_combined_jobs(
             p["status"] = state
 
         def is_abandoned(self, portal_key):
+            if cancel_event is not None and cancel_event.is_set():
+                return True
             with self.lock:
                 p = self.portals.get(portal_key)
                 return bool(p and p["state"] in ("timeout", "skipped"))
@@ -289,8 +331,10 @@ def _fetch_combined_jobs(
                 p = self.portals.get(portal_key)
                 if not p:
                     return
+                now_ts = time.time()
                 self._set_state(p, "running")
-                p["start_time"] = time.time()
+                p["start_time"] = now_ts
+                p["last_activity"] = now_ts
                 p["current_task"] = task
                 if url:
                     p["url"] = url
@@ -303,11 +347,26 @@ def _fetch_combined_jobs(
                 p = self.portals.get(portal_key)
                 if not p or p["state"] != "running":
                     return
+                p["last_activity"] = time.time()
+                p["slow"] = False
                 p["current_task"] = task
                 if scanned is not None:
                     p["scanned"] = int(scanned)
                 self.log(portal_key, level, task, url=url, task=task)
             self.emit_progress(portal_key, task, status="running")
+
+        def touch_activity(self, portal_key, coverage_info=None):
+            with self.lock:
+                p = self.portals.get(portal_key)
+                if not p:
+                    return
+                p["last_activity"] = time.time()
+                p["slow"] = False
+                if isinstance(coverage_info, dict):
+                    if coverage_info.get("stop_reason"):
+                        p["stop_reason"] = str(coverage_info["stop_reason"])
+                    if coverage_info.get("note"):
+                        p["coverage_note"] = str(coverage_info["note"])
 
         def finish_portal(
             self,
@@ -342,6 +401,11 @@ def _fetch_combined_jobs(
                     p["rejected"] = max(0, source_raw - source_valid)
                     p["duplicates"] += int(cross_duplicates or 0)
                     p["current_task"] = f"Completed ({source_valid} verified of {source_raw} scanned)"
+                    if p.get("stop_reason") in ("rate_limited", "inactivity_timeout", "source_error", "source_limit"):
+                        p["current_task"] = (
+                            f"Partial results — stopped: {p['stop_reason']} "
+                            f"({source_valid} verified of {source_raw} scanned)"
+                        )
                     status = "source_done"
 
                     if audit_exclusions:
@@ -405,7 +469,7 @@ def _fetch_combined_jobs(
             )
 
         def check_timeouts(self):
-            """Flags slow portals and abandons portals that exceeded their hard timeout."""
+            """Flags slow portals and stops portals only if inactive past their inactivity timeout."""
             timed_out = []
             now = time.time()
             with self.lock:
@@ -413,18 +477,22 @@ def _fetch_combined_jobs(
                     if p["state"] != "running" or "start_time" not in p:
                         continue
                     elapsed = now - p["start_time"]
+                    idle_s = now - float(p.get("last_activity") or p["start_time"])
                     p["elapsed_ms"] = int(elapsed * 1000)
-                    if elapsed >= p["timeout_s"]:
+                    inactivity_limit = float(p.get("inactivity_timeout_s") or p.get("timeout_s") or 120)
+                    if idle_s >= inactivity_limit:
                         self._set_state(p, "timeout")
                         p["errors"] += 1
                         p["slow"] = True
                         p["duration_ms"] = p["elapsed_ms"]
-                        p["current_task"] = f"Timed out after {int(elapsed)}s — portal unresponsive, skipped"
-                        self.log(key, "error", f"{p['name']} did not respond within {p['timeout_s']}s; continuing without it")
+                        p["stop_reason"] = "inactivity_timeout"
+                        p["coverage_note"] = f"Stopped after {int(idle_s)}s without activity; results may be incomplete."
+                        p["current_task"] = f"Inactive for {int(idle_s)}s — portal unresponsive, stopped"
+                        self.log(key, "error", f"{p['name']} had no activity for {int(inactivity_limit)}s; continuing without it")
                         timed_out.append(key)
-                    elif elapsed >= p["soft_timeout_s"] and not p["slow"]:
+                    elif idle_s >= p["soft_timeout_s"] and not p["slow"]:
                         p["slow"] = True
-                        self.log(key, "warning", f"{p['name']} is slow: still running after {int(elapsed)}s (timeout at {p['timeout_s']}s)")
+                        self.log(key, "warning", f"{p['name']} is waiting on upstream response ({int(idle_s)}s idle; inactivity timeout at {int(inactivity_limit)}s)")
                 if timed_out:
                     self._update_workers()
             return timed_out
@@ -490,6 +558,13 @@ def _fetch_combined_jobs(
                 new_items = self.recent_items[self._items_cursor:]
                 self._items_cursor = len(self.recent_items)
 
+                coverage_warnings = []
+                for p in self.portals.values():
+                    if p.get("state") in ("timeout", "failed", "blocked"):
+                        coverage_warnings.append(f"{p['name']}: incomplete coverage ({p['state']}) — {p.get('coverage_note') or p.get('current_task')}")
+                    elif p.get("stop_reason") in ("source_limit", "rate_limited", "custom_limit", "inactivity_timeout") and p.get("coverage_note"):
+                        coverage_warnings.append(f"{p['name']}: {p['coverage_note']}")
+
                 data = {
                     "source": source,
                     "stage": _redact(stage),
@@ -501,19 +576,21 @@ def _fetch_combined_jobs(
                     "source_raw_count": source_raw_count,
                     "status": status,
                     "audit": audit,
+                    "coverage_warnings": coverage_warnings,
                     "portals": _copy.deepcopy(self.portals),
                     "live_metrics": {
                         # `scanned` kept for compatibility; `raw_scanned` is what the dashboard reads
                         "scanned": max(total_scanned, raw_found or 0),
                         "raw_scanned": max(total_scanned, raw_found or 0),
                         "accepted": found or 0,
+                        "unique": found or 0,
                         "rejected": total_rejected,
                         "duplicates": total_duplicates,
                         "errors": total_errors,
                         "execution_time_seconds": round(now - self.start_time, 2),
                         "active_portal": ", ".join(running_names) if running_names else ("Done" if status == "complete" else "—"),
                     },
-                    "google_maps_metrics": dict(self.google_maps_metrics),
+                    "google_maps_metrics": _copy.deepcopy(self.google_maps_metrics),
                     "workers": _copy.deepcopy(self.workers),
                     "new_logs": list(self.new_logs_buffer),
                     # Only items discovered since the previous event (frontend appends them)
@@ -529,7 +606,9 @@ def _fetch_combined_jobs(
     tracker = _ScraperMonitoringTracker()
 
     active_keys = []
-    if has_portals or source_clean in {"arbeitsagentur", "arbeitsagentur.de"}:
+    if source_clean == "arbeitsagentur_scraper":
+        active_keys.append("arbeitsagentur_scraper")
+    if has_portals or source_clean in {"arbeitsagentur", "arbeitsagentur.de", "bundesapi"}:
         active_keys.append("arbeitsagentur")
     if has_portals or source_clean in {"ausbildung_de", "ausbildung.de"}:
         active_keys.append("ausbildung_de")
@@ -539,6 +618,8 @@ def _fetch_combined_jobs(
         active_keys.append("aubi_plus")
     if has_portals or source_clean in {"ihk", "ihk.de", "ihk_lehrstellenboerse"}:
         active_keys.append("ihk")
+    if has_linkedin:
+        active_keys.append("linkedin")
     if has_gmaps:
         active_keys.append("google_maps")
 
@@ -548,20 +629,17 @@ def _fetch_combined_jobs(
     seen_refs = set()
 
     def _merge_portal_jobs(portal_key, new_jobs, default_source, ref_fn):
-        """Thread-safely merges a portal's raw jobs into the shared list; returns cross-portal duplicates."""
-        dup = 0
+        """Retain source rows until the shared vacancy-aware final merge."""
+        from services.vacancy_identity import merge_vacancies
         with state_lock:
-            if tracker.is_abandoned(portal_key):
+            if tracker.is_abandoned(portal_key) and not _source_options and not any(
+                    row.get("discovery_engine") == "BundesAPI" for row in new_jobs):
                 return 0
             for j in new_jobs:
                 j.setdefault("source", default_source)
-                ref = ref_fn(j)
-                if ref and ref not in seen_refs:
-                    seen_refs.add(ref)
-                    jobs.append(j)
-                elif ref:
-                    dup += 1
-        return dup
+            unique = merge_vacancies(new_jobs)
+            jobs.extend(unique)
+        return len(new_jobs) - len(unique)
 
     def _simple_ref(j):
         return j.get("reference") or j.get("url")
@@ -601,10 +679,26 @@ def _fetch_combined_jobs(
 
     portal_runners = []
 
+    def _source_session():
+        if not _source_options:
+            return None
+        from services.search_sources import ControlledSession
+        req_to = _source_options.get("request_timeout") or min(30, _source_options.get("timeout") or 30)
+        if source_clean == "arbeitsagentur_scraper":
+            from services.bundesapi_transport import source_session
+            return source_session(cancel_event or threading.Event(), _source_options.get("interval", 1), req_to)
+        return ControlledSession(cancel_event or threading.Event(), _source_options.get("interval", 1), req_to)
+
+    # Effective per-source limit: None means "All Available Results (No Local Limit)"
+    effective_global_limit: Optional[int] = (
+        int(max_jobs) if (max_jobs is not None and int(max_jobs) > 0) else None
+    )
+
     # 1. Arbeitsagentur
-    if "arbeitsagentur" in active_keys:
+    aa_key = "arbeitsagentur_scraper" if source_clean == "arbeitsagentur_scraper" else "arbeitsagentur"
+    if aa_key in active_keys:
         aa_label = "Live Jobs" if mode_clean == "arbeit" else "Vocational / Apprenticeships"
-        aa_limit = max_jobs if not is_all and not has_portals else min(max(15, max_jobs // 2), 4000)
+        aa_limit = _source_options.get("limit") if _source_options else effective_global_limit
         aa_angebotsart = 1 if mode_clean == "arbeit" else 4
 
         def _aa_progress(info):
@@ -612,17 +706,38 @@ def _fetch_combined_jobs(
                 return
             pg = int(info.get("page") or 1)
             total_fetched = int(info.get("total_fetched") or 0)
-            if pg == 1 or pg % 3 == 0:
+            tracker.touch_activity(aa_key)
+            if info.get("jobs_delta") or info.get("removed_references"):
+                updates = [dict(row, source="Arbeitsagentur (BundesAPI)") for row in info.get("jobs_delta", [])]
+                phase = info.get("phase", "discovery")
+                with tracker.lock:
+                    tracker.portals[aa_key].update(scanned=info.get("scanned", total_fetched), accepted=total_fetched,
+                        current_task=f"BundesAPI {phase}: {total_fetched} vacancies available", last_activity=time.time())
+                    portal = dict(tracker.portals[aa_key])
+                if progress_callback:
+                    progress_callback({"stage": portal["current_task"], "portals": {aa_key: portal},
+                        "source_results": {aa_key: {"upserts": updates, "removed_references": info.get("removed_references", [])}},
+                        "bundesapi_metrics": info.get("metrics", {})})
+                return
+            if pg == 1 or pg % 2 == 0:
                 tracker.set_task(
-                    "arbeitsagentur",
+                    aa_key,
                     f"Arbeitsagentur ({aa_label}): page {pg} — {total_fetched} listings fetched...",
                     scanned=total_fetched,
                 )
 
         def _fetch_aa():
-            scraper = EnhancedJobScraper()
+            from services.bundesapi_client import authorization_status
+            from services.ausbildung_catalog import match_catalog_entry
+            use_bundesapi = source_clean != "arbeitsagentur_scraper" and (source_clean == "bundesapi" or (mode_clean == "ausbildung" and authorization_status()["enabled"] and match_catalog_entry(portal_keyword)))
+            if use_bundesapi:
+                from services.bundesapi_discovery import BundesAPIAusbildungScraper
+                req_to = _source_options.get("request_timeout") or _source_options.get("timeout")
+                scraper = BundesAPIAusbildungScraper(request_interval=_source_options.get("interval"), request_timeout=req_to)
+            else:
+                scraper = EnhancedJobScraper(session=_source_session())
             try:
-                return scraper.fetch_all_jobs(
+                res = scraper.fetch_all_jobs(
                     portal_keyword,
                     location,
                     max_jobs=aa_limit,
@@ -630,10 +745,11 @@ def _fetch_combined_jobs(
                     angebotsart=aa_angebotsart,
                     umkreis=radius_val,
                     progress_callback=_aa_progress,
-                    should_stop=lambda: tracker.is_abandoned("arbeitsagentur"),
+                    should_stop=lambda: tracker.is_abandoned(aa_key),
+                    **({"cancel_event": cancel_event} if use_bundesapi else {}),
                 )
             except TypeError:
-                return scraper.fetch_all_jobs(
+                res = scraper.fetch_all_jobs(
                     portal_keyword,
                     location,
                     max_jobs=aa_limit,
@@ -641,104 +757,251 @@ def _fetch_combined_jobs(
                     angebotsart=aa_angebotsart,
                     umkreis=radius_val,
                 )
+            tracker.touch_activity(aa_key, getattr(scraper, "coverage_info", None))
+            if aa_key == "arbeitsagentur_scraper":
+                for row in res:
+                    row["source"] = "Arbeitsagentur (Original Scraper)"
+                    row["discovery_engine"] = "EnhancedJobScraper"
+            elif source_clean == "bundesapi":
+                for row in res:
+                    row["source"] = "Arbeitsagentur (BundesAPI)"
+            return res
 
-        portal_runners.append(("arbeitsagentur", lambda: _run_standard_portal(
-            "arbeitsagentur", "Arbeitsagentur",
-            f"Arbeitsagentur ({aa_label}): Fetching official live vacancies...",
-            "https://rest.arbeitsagentur.de/opensearch/anti-robot/jobs",
+        portal_runners.append((aa_key, lambda: _run_standard_portal(
+            aa_key, "Arbeitsagentur (Original Scraper)" if aa_key == "arbeitsagentur_scraper" else "Arbeitsagentur",
+            f"Arbeitsagentur ({aa_label}): Fetching all available official live vacancies...",
+            "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs",
             _fetch_aa, "Arbeitsagentur", _aa_ref,
         )))
 
     # 2. Ausbildung.de
     if "ausbildung_de" in active_keys:
-        adb_limit = max_jobs if not is_all and not has_portals else min(max(15, max_jobs // 3), 400)
+        adb_limit = _source_options.get("limit") if _source_options else effective_global_limit
+
+        def _fetch_adb():
+            sc = AusbildungDeScraper(session=_source_session())
+            res = sc.fetch_jobs(
+                keyword=portal_keyword,
+                location=location,
+                max_jobs=adb_limit,
+                published_since_days=published_since_days,
+                progress_callback=lambda info: tracker.set_task(
+                    "ausbildung_de",
+                    f"Ausbildung.de: page {info.get('page', 1)} — {info.get('total_fetched', 0)} listings fetched...",
+                    scanned=info.get("total_fetched", 0),
+                ),
+                should_stop=lambda: tracker.is_abandoned("ausbildung_de"),
+            )
+            tracker.touch_activity("ausbildung_de", getattr(sc, "coverage_info", None))
+            return res
+
         portal_runners.append(("ausbildung_de", lambda: _run_standard_portal(
             "ausbildung_de", "Ausbildung.de",
             "Ausbildung.de: Crawling apprenticeship listings...",
             "https://www.ausbildung.de/suche/",
-            lambda: AusbildungDeScraper().fetch_jobs(
-                keyword=portal_keyword, location=location, max_jobs=adb_limit, published_since_days=published_since_days,
-            ),
+            _fetch_adb,
             "ausbildung.de", _simple_ref,
         )))
 
     # 3. Azubiyo.de
     if "azubiyo" in active_keys:
-        az_limit = max_jobs if not is_all and not has_portals else min(max(12, max_jobs // 4), 250)
+        az_limit = _source_options.get("limit") if _source_options else effective_global_limit
+
+        def _fetch_az():
+            sc = AzubiyoScraper(session=_source_session())
+            res = sc.fetch_jobs(
+                keyword=portal_keyword,
+                location=location,
+                max_jobs=az_limit,
+                progress_callback=lambda info: tracker.set_task(
+                    "azubiyo",
+                    f"Azubiyo: page {info.get('page', 1)} — {info.get('total_fetched', 0)} listings fetched...",
+                    scanned=info.get("total_fetched", 0),
+                ),
+                should_stop=lambda: tracker.is_abandoned("azubiyo"),
+            )
+            tracker.touch_activity("azubiyo", getattr(sc, "coverage_info", None))
+            return res
+
         portal_runners.append(("azubiyo", lambda: _run_standard_portal(
             "azubiyo", "Azubiyo",
             "Azubiyo: Querying vocational listings...",
             "https://www.azubiyo.de/ausbildungsplaetze/",
-            lambda: AzubiyoScraper().fetch_jobs(keyword=portal_keyword, location=location, max_jobs=az_limit),
+            _fetch_az,
             "azubiyo.de", _simple_ref,
         )))
 
     # 4. AUBI-plus
     if "aubi_plus" in active_keys:
-        aubi_limit = max_jobs if not is_all and not has_portals else min(max(12, max_jobs // 4), 250)
+        aubi_limit = _source_options.get("limit") if _source_options else effective_global_limit
+
+        def _fetch_aubi():
+            sc = AubiPlusScraper(session=_source_session())
+            res = sc.fetch_jobs(
+                keyword=portal_keyword,
+                location=location,
+                max_jobs=aubi_limit,
+                progress_callback=lambda info: tracker.set_task(
+                    "aubi_plus",
+                    f"AUBI-plus: page {info.get('page', 1)} — {info.get('total_fetched', 0)} listings fetched...",
+                    scanned=info.get("total_fetched", 0),
+                ),
+                should_stop=lambda: tracker.is_abandoned("aubi_plus"),
+            )
+            tracker.touch_activity("aubi_plus", getattr(sc, "coverage_info", None))
+            return res
+
         portal_runners.append(("aubi_plus", lambda: _run_standard_portal(
             "aubi_plus", "AUBI-plus",
             "AUBI-plus: Checking vocational database...",
             "https://www.aubi-plus.de/suchmaschine/",
-            lambda: AubiPlusScraper().fetch_jobs(keyword=portal_keyword, location=location, max_jobs=aubi_limit),
+            _fetch_aubi,
             "aubi-plus.de", _simple_ref,
         )))
 
     # 5. IHK Lehrstellenbörse
     if "ihk" in active_keys:
-        ihk_limit = max_jobs if not is_all and not has_portals else min(max(12, max_jobs // 4), 300)
+        ihk_limit = _source_options.get("limit") if _source_options else effective_global_limit
+
+        def _fetch_ihk():
+            sc = IhkScraper(session=_source_session())
+            res = sc.fetch_jobs(
+                keyword=portal_keyword,
+                location=location,
+                max_jobs=ihk_limit,
+                progress_callback=lambda info: tracker.set_task(
+                    "ihk",
+                    f"IHK Lehrstellenbörse: page {info.get('page', 1)} — {info.get('total_fetched', 0)} listings fetched...",
+                    scanned=info.get("total_fetched", 0),
+                ),
+                should_stop=lambda: tracker.is_abandoned("ihk"),
+            )
+            tracker.touch_activity("ihk", getattr(sc, "coverage_info", None))
+            return res
+
         portal_runners.append(("ihk", lambda: _run_standard_portal(
             "ihk", "IHK",
             "IHK Lehrstellenbörse: Querying Chamber of Commerce registry...",
             "https://www.lehrstellen-boerse.de/",
-            lambda: IhkScraper().fetch_jobs(keyword=portal_keyword, location=location, max_jobs=ihk_limit),
+            _fetch_ihk,
             "ihk.de", _simple_ref,
         )))
 
-    # 6. Google Maps (when selected explicitly or as part of all sources)
+    # 6. LinkedIn (dedicated python-jobspy engine, LinkedIn-only)
+    if "linkedin" in active_keys:
+        from services.linkedin_jobspy_scraper import LinkedInJobSpyScraper, clamp_results_wanted
+
+        li_limit = clamp_results_wanted(
+            linkedin_results_wanted
+            if linkedin_results_wanted is not None
+            else (_source_options.get("limit") if _source_options else effective_global_limit),
+            default=None,
+        )
+
+        def _fetch_linkedin():
+            inactivity_s = int((_source_options.get("inactivity_timeout") or _source_options.get("timeout") or 120) if _source_options else 120)
+            li_scraper = LinkedInJobSpyScraper(
+                results_wanted=li_limit,
+                distance=radius_val or 50,
+                fetch_description=linkedin_fetch_description,
+                crawl_emails=linkedin_crawl_emails,
+                request_delay_seconds=_source_options.get("interval", 2.5),
+                inactivity_timeout_seconds=inactivity_s,
+            )
+            res = li_scraper.fetch_jobs(
+                keyword=keyword or portal_keyword,
+                location=location,
+                mode=mode_clean,
+                max_jobs=li_limit,
+                published_since_days=published_since_days,
+                distance=radius_val or 50,
+                fetch_description=linkedin_fetch_description,
+                crawl_emails=linkedin_crawl_emails,
+                cancel_event=cancel_event,
+                on_progress=lambda info: tracker.set_task(
+                    "linkedin",
+                    f"LinkedIn (JobSpy): query {info.get('query_index', 1)}/{info.get('queries_total', 1)}, page {info.get('page', 1)} — {info.get('found', 0)} vacancies...",
+                    scanned=info.get("scanned", info.get("found", 0)),
+                ),
+                on_log=lambda lvl, msg: (
+                    tracker.touch_activity("linkedin"),
+                    tracker.log(
+                        "linkedin",
+                        "warning" if lvl == "warning" else "info",
+                        msg,
+                        url="https://www.linkedin.com/jobs/search/",
+                    ),
+                ),
+            )
+            tracker.touch_activity("linkedin", getattr(li_scraper, "coverage_info", None))
+            return res
+
+        portal_runners.append(("linkedin", lambda: _run_standard_portal(
+            "linkedin", "LinkedIn (JobSpy)",
+            "LinkedIn (JobSpy): Discovering all available published vacancies...",
+            "https://www.linkedin.com/jobs/search/",
+            _fetch_linkedin,
+            "LinkedIn", _simple_ref,
+        )))
+
+    # 6. Google Maps (powered by gosom/google-maps-scraper)
+    effective_gmaps_concurrency = clamp_concurrency(
+        gmaps_concurrency if gmaps_concurrency is not None else get_default_concurrency()
+    )
+    effective_gmaps_depth = clamp_depth(gmaps_depth, default=1)
+    active_gmaps_scraper = GosomMapsScraper(
+        concurrency=effective_gmaps_concurrency,
+        depth=effective_gmaps_depth,
+    ) if "google_maps" in active_keys else None
+
     def _run_google_maps():
         gmaps_label = "Local Employers & Websites" if mode_clean == "arbeit" else "Local Training Companies & Career Websites"
         tracker.start_portal(
             "google_maps",
-            f"Google Maps ({gmaps_label}): Initiating nationwide discovery across cities & rural areas...",
-            url="https://overpass-api.de/api/interpreter",
+            f"Google Maps Scraper ({gmaps_label}): Initializing company discovery (concurrency={effective_gmaps_concurrency})...",
+            url="https://www.google.com/maps",
         )
         try:
             from scraper.google_maps_ausbildung_verifier import GoogleMapsAusbildungVerifier
-            from scraper.overpass_scraper import OverpassBusinessScraper
             from services.geographic_batching import geographic_batching
             from services.geographic_checkpoint_manager import geographic_checkpoint_manager
 
             unconfirmed_maps_companies = []
             gm = tracker.google_maps_metrics
 
-            # 1. Determine target employer categories
-            parsed_custom_cats = []
-            if custom_categories:
-                if isinstance(custom_categories, list):
-                    parsed_custom_cats = [str(c).strip() for c in custom_categories if str(c).strip()]
-                elif isinstance(custom_categories, str):
-                    parsed_custom_cats = [c.strip() for c in custom_categories.split(",") if c.strip()]
+            def _should_stop_gmaps() -> bool:
+                return tracker.is_abandoned("google_maps") or bool(cancel_event and cancel_event.is_set())
 
-            if parsed_custom_cats:
-                categories_to_query = parsed_custom_cats
-            elif auto_categories and prof_info.get("employer_categories"):
-                categories_to_query = [
-                    cat.get("search_term") or cat.get("category")
-                    for cat in prof_info.get("employer_categories", [])
-                ]
+            def _on_gmaps_log(lvl: str, msg: str) -> None:
+                clean_lvl = "warning" if lvl in ("warn", "warning") else ("error" if lvl in ("error", "fatal") else "info")
+                tracker.touch_activity("google_maps")
+                tracker.log("google_maps", clean_lvl, msg, url="https://www.google.com/maps")
+
+            def _on_gmaps_progress(info):
+                tracker.touch_activity("google_maps")
+                with tracker.lock:
+                    submitted = gm.setdefault("submitted_queries", [])
+                    for query in info.get("queries", []):
+                        if query not in submitted:
+                            submitted.append(query)
+                    gm["active_queries"] = info.get("queries", [])
+                    gm["queries_submitted"] = len(submitted)
+                    gm["scraper_stage"] = info.get("stage", "scraping")
+                    gm["companies_found"] = len(discovered_raw) + int(info.get("businesses_found", 0))
+                    gm["batch_emails_found"] = int(info.get("emails_found", 0))
+                tracker.emit_progress("Google Maps", "discovery", raw_found=gm["companies_found"])
+
+            # 1. Determine target employer search terms (supports all 48 Ausbildungen & custom categories)
+            if custom_categories is not None and custom_categories != "":
+                categories_to_query = get_profession_search_terms(keyword, custom_categories=custom_categories)
+            elif auto_categories:
+                categories_to_query = get_profession_search_terms(keyword)
             else:
-                categories_to_query = [keyword]
-            categories_to_query = [c for c in categories_to_query if c] or [keyword]
+                categories_to_query = []
+            if not categories_to_query:
+                raise ValueError("No employer categories selected. Select a supported profession or add specific employer categories.")
 
-            from services.profession_intelligence import profession_intelligence
-            resolution = profession_intelligence.resolve_osm_tags_for_categories(
-                categories_to_query, profession_context=prof_info
-            )
-            resolved_osm_tags = resolution.get("resolved_tags", [])
-            unresolved_cats = resolution.get("unresolved_categories", [])
-
-            # 2. Comprehensive Geographic Coverage Plan (All 16 Bundesländer, cities & rural municipalities)
+            # 2. Comprehensive Geographic Coverage Plan (All 16 Bundesländer or localized city)
             is_nationwide = geographic_batching.is_nationwide_query(location)
             geo_plan = geographic_batching.get_nationwide_coverage_plan(location=location)
             planned_regions = geo_plan.get("regions", [])
@@ -749,138 +1012,175 @@ def _fetch_combined_jobs(
                 gm["regions_total"] = len(planned_regions)
                 gm["regions_scanned"] = 0
                 gm["municipalities_covered"] = 0
-                gm["resume_status"] = "active"
+                gm["resume_status"] = "resumed" if resume_checkpoint_id else "active"
                 gm["is_completed"] = False
 
             tracker.log(
                 "google_maps",
                 "info",
-                f"Google Maps AI: Starting {'nationwide discovery across ' + str(len(planned_regions)) + ' regions' if is_nationwide else 'localized search in ' + location} for '{norm_keyword}' ({len(resolved_osm_tags)} OSM tags).",
-            )
-            if unresolved_cats:
-                tracker.log(
-                    "google_maps",
-                    "warning",
-                    f"Google Maps AI: Categories without specific OSM tag mapping (omitted from query): {', '.join(unresolved_cats)}",
-                )
-
-            # Persistent Checkpoint
-            search_checkpoint_id = f"gmaps_search_{int(time.time())}"
-            geographic_checkpoint_manager.create_checkpoint(
-                search_id=search_checkpoint_id,
-                profession=norm_keyword,
-                categories=categories_to_query,
-                regions=planned_regions,
-                resolved_osm_tags=resolved_osm_tags,
-                scope=geo_plan.get("scope", "nationwide"),
-                location=location,
+                f"Google Maps Scraper: Starting {'nationwide discovery across ' + str(len(planned_regions)) + ' regions' if is_nationwide else 'localized search in ' + (location or 'Berlin')} for '{norm_keyword}' ({len(categories_to_query)} search terms, concurrency={effective_gmaps_concurrency}).",
             )
 
-            overpass_scraper = OverpassBusinessScraper()
-            discovered_raw = []
-            seen_biz_keys = set()
-            max_per_region = 30 if is_nationwide else 60
-            max_nationwide_budget = 300 if is_nationwide else 100
-
-            # 3. Phase 1: Geographic Discovery Loop across Regions & Municipalities (Zero 15-business cap!)
-            for reg in planned_regions:
-                if tracker.is_abandoned("google_maps"):
-                    break
-                if len(discovered_raw) >= max_nationwide_budget:
-                    tracker.log("google_maps", "info", f"Nationwide discovery budget reached ({len(discovered_raw)} companies).")
-                    break
-
-                r_id = reg.get("region_id") or "REGION"
-                r_name = reg.get("name") or r_id
-                bbox = reg.get("bbox")
-                target_cities = reg.get("target_cities") or reg.get("major_cities") or []
-
-                with tracker.lock:
-                    gm["current_region"] = r_name
-                    gm["city"] = r_name
-                tracker.set_task(
-                    "google_maps",
-                    f"Overpass: scanning '{r_name}' ({len(categories_to_query)} categories, cities & rural districts)...",
-                    url="https://overpass-api.de/api/interpreter",
+            # Persistent Checkpoint (create new or resume existing)
+            search_checkpoint_id = str(resume_checkpoint_id or "").strip() or f"gmaps_search_{int(time.time())}"
+            checkpoint = None
+            if resume_checkpoint_id:
+                checkpoint = geographic_checkpoint_manager.resume_checkpoint(search_checkpoint_id)
+            if not checkpoint:
+                checkpoint = geographic_checkpoint_manager.create_checkpoint(
+                    search_id=search_checkpoint_id,
+                    profession=norm_keyword,
+                    categories=categories_to_query,
+                    regions=planned_regions,
+                    search_queries=categories_to_query,
+                    scope=geo_plan.get("scope", "nationwide"),
+                    location=location,
                 )
 
-                batch = []
-                # Strategy A: BBox Query (Covers Großstädte, Mittelstädte, Kleinstädte & Dörfer in one spatial slice)
-                if bbox:
-                    try:
-                        batch = overpass_scraper.search_businesses_bbox(
-                            bbox=bbox,
-                            osm_tags=resolved_osm_tags,
-                            categories=categories_to_query,
-                            limit=max_per_region,
-                            default_city=r_name,
-                            profession_context=norm_keyword,
-                        ) or []
-                    except Exception as b_err:
-                        tracker.log("google_maps", "warning", f"BBox query for '{r_name}' failed: {b_err}")
-                        batch = []
+            scanned_region_ids = set(checkpoint.get("scanned_regions") or [])
+            completed_queries = list(checkpoint.get("completed_queries") or [])
 
-                # Strategy B: Municipal sampling across cities, small towns, and rural municipalities if bbox empty
-                if not batch and target_cities:
-                    for t_city in target_cities[:3]:
-                        if tracker.is_abandoned("google_maps"):
-                            break
-                        try:
-                            c_batch = overpass_scraper.search_businesses(
-                                city=t_city,
-                                category=categories_to_query[0] if categories_to_query else "handwerk",
-                                categories=categories_to_query,
-                                osm_tags=resolved_osm_tags,
-                                limit=max(10, max_per_region // 2),
-                                profession_context=norm_keyword,
-                            ) or []
-                            batch.extend(c_batch)
-                        except Exception as c_err:
-                            tracker.log("google_maps", "warning", f"Overpass query for '{t_city}' ({r_name}) failed: {c_err}")
+            discovered_raw = list(checkpoint.get("discovered_businesses") or [])
+            seen_biz_keys = {
+                (
+                    (b.get("name") or "").lower().strip(),
+                    (b.get("maps_url") or b.get("place_id") or b.get("address") or b.get("street") or b.get("city") or b.get("website") or "").lower().strip(),
+                )
+                for b in discovered_raw
+            }
+            # No artificial local cap when limit is None (All Available Results)
+            gmaps_custom_limit = _source_options.get("limit") if _source_options else effective_global_limit
+            max_per_region: Optional[int] = gmaps_custom_limit
+            max_nationwide_budget: Optional[int] = gmaps_custom_limit
+            gmaps_inactivity_s = int((_source_options.get("inactivity_timeout") or _source_options.get("timeout") or 180) if _source_options else 180)
 
-                # Deduplicate and register newly discovered businesses
-                new_in_reg = []
-                for b in batch:
+            def _register_batch(batch_rows: List[Dict[str, Any]], r_id: str, r_name: str) -> List[Dict[str, Any]]:
+                added = []
+                for b in batch_rows or []:
                     b_key = (
                         (b.get("name") or "").lower().strip(),
-                        (b.get("website") or b.get("street") or b.get("city") or "").lower().strip(),
+                        (b.get("maps_url") or b.get("place_id") or b.get("address") or b.get("street") or b.get("city") or b.get("website") or "").lower().strip(),
                     )
                     if b_key not in seen_biz_keys:
                         seen_biz_keys.add(b_key)
-                        b["target_category"] = categories_to_query[0]
+                        b.setdefault("target_category", categories_to_query[0])
                         b["region_id"] = r_id
                         b["region_name"] = r_name
+                        b["source"] = "Google Maps"
                         discovered_raw.append(b)
-                        new_in_reg.append(b)
+                        added.append(b)
+                return added
 
+            # 3. Phase 1: Discovery via gosom/google-maps-scraper
+            if not is_nationwide and location:
+                tracker.set_task(
+                    "google_maps",
+                    f"Google Maps Scraper: searching '{location}' for {', '.join(categories_to_query[:3])}...",
+                    url="https://www.google.com/maps",
+                )
+                local_batch = active_gmaps_scraper.search_businesses(
+                    city=location,
+                    category=categories_to_query[0],
+                    categories=categories_to_query,
+                    limit=max_nationwide_budget,
+                    concurrency=effective_gmaps_concurrency,
+                    depth=effective_gmaps_depth,
+                    extract_emails=True,
+                    stop_check=_should_stop_gmaps,
+                    on_log=_on_gmaps_log,
+                    on_progress=_on_gmaps_progress,
+                    inactivity_timeout_seconds=gmaps_inactivity_s,
+                    profession_context=norm_keyword,
+                ) or []
+                added_local = _register_batch(local_batch, planned_regions[0].get("region_id", "LOCAL") if planned_regions else "LOCAL", location)
                 with tracker.lock:
                     gm["companies_found"] = len(discovered_raw)
-                    gm["regions_scanned"] += 1
+                    gm["regions_scanned"] = max(1, gm["regions_scanned"])
                     distinct_mun = {b.get("city") for b in discovered_raw if b.get("city")}
                     gm["municipalities_covered"] = len(distinct_mun)
-
-                # Persist checkpoint to disk
+                    gm["emails_extracted"] += sum(1 for b in added_local if b.get("email"))
                 geographic_checkpoint_manager.update_region_progress(
                     search_id=search_checkpoint_id,
-                    region_id=r_id,
-                    status="scanned",
-                    discovered_batch=new_in_reg,
+                    region_id=planned_regions[0].get("region_id", "LOCAL") if planned_regions else "LOCAL",
+                    status="deferred" if _should_stop_gmaps() else "scanned",
+                    discovered_batch=added_local,
                 )
+            else:
+                for reg in planned_regions:
+                    if _should_stop_gmaps():
+                        break
+                    r_id = reg.get("region_id") or "REGION"
+                    r_name = reg.get("name") or r_id
+                    if r_id in scanned_region_ids:
+                        with tracker.lock:
+                            gm["regions_scanned"] += 1
+                        continue
+                    if max_nationwide_budget is not None and len(discovered_raw) >= max_nationwide_budget:
+                        tracker.log("google_maps", "info", f"Custom Google Maps limit reached ({len(discovered_raw)} companies).")
+                        break
 
-                tracker.log(
-                    "google_maps",
-                    "info",
-                    f"Overpass discovery in '{r_name}' returned {len(batch)} businesses ({len(discovered_raw)} total across Germany, {len(distinct_mun)} municipalities)",
-                    url="https://overpass-api.de/api/interpreter",
-                )
+                    with tracker.lock:
+                        gm["current_region"] = r_name
+                        gm["city"] = r_name
+                    tracker.set_task(
+                        "google_maps",
+                        f"Google Maps Scraper: scanning '{r_name}' ({len(categories_to_query)} search terms)...",
+                        url="https://www.google.com/maps",
+                    )
 
-            if not discovered_raw and not tracker.is_abandoned("google_maps"):
-                city_query = location or "Berlin"
-                discovered_raw = overpass_scraper.search_businesses(city=city_query, category=keyword, limit=15) or []
+                    batch: List[Dict[str, Any]] = []
+                    newly_done_queries: List[str] = []
+                    try:
+                        reg_res = active_gmaps_scraper.search_region(
+                            region=reg,
+                            profession=keyword or norm_keyword,
+                            categories=categories_to_query,
+                            limit=max_per_region,
+                            concurrency=effective_gmaps_concurrency,
+                            depth=effective_gmaps_depth,
+                            extract_emails=True,
+                            stop_check=_should_stop_gmaps,
+                            on_log=_on_gmaps_log,
+                            on_progress=_on_gmaps_progress,
+                            inactivity_timeout_seconds=gmaps_inactivity_s,
+                            completed_queries=completed_queries,
+                        )
+                        if isinstance(reg_res, dict):
+                            batch = reg_res.get("businesses") or []
+                            newly_done_queries = list(reg_res.get("completed_queries") or [])
+                            completed_queries.extend(q for q in newly_done_queries if q not in completed_queries)
+                        else:
+                            batch = list(reg_res or [])
+                    except Exception as reg_err:
+                        tracker.log("google_maps", "warning", f"Google Maps query for '{r_name}' failed: {reg_err}")
+
+                    new_in_reg = _register_batch(batch, r_id, r_name)
+                    with tracker.lock:
+                        gm["companies_found"] = len(discovered_raw)
+                        gm["regions_scanned"] += 1
+                        distinct_mun = {b.get("city") for b in discovered_raw if b.get("city")}
+                        gm["municipalities_covered"] = len(distinct_mun)
+
+                    geographic_checkpoint_manager.update_region_progress(
+                        search_id=search_checkpoint_id,
+                        region_id=r_id,
+                        status="deferred" if _should_stop_gmaps() else "scanned",
+                        discovered_batch=new_in_reg,
+                        completed_queries=newly_done_queries,
+                    )
+                    tracker.log(
+                        "google_maps",
+                        "info",
+                        f"Google Maps discovery in '{r_name}' returned {len(batch)} businesses ({len(discovered_raw)} total across Germany, {len(distinct_mun)} municipalities)",
+                        url="https://www.google.com/maps",
+                    )
+
+            if _should_stop_gmaps():
                 with tracker.lock:
-                    gm["companies_found"] = len(discovered_raw)
+                    gm["resume_status"] = "paused"
+                geographic_checkpoint_manager.pause_checkpoint(search_checkpoint_id)
 
-            # 4. Phase 2: Separate Verification Queue
+            # 4. Phase 2: Separate Verification Queue (preserves emails & verifies active Ausbildung vs Potential Employer)
             tracker.set_task(
                 "google_maps",
                 f"Verifying {len(discovered_raw)} discovered businesses & career websites (6 parallel workers)...",
@@ -897,7 +1197,7 @@ def _fetch_combined_jobs(
                 return v
 
             def _verify(biz):
-                if tracker.is_abandoned("google_maps"):
+                if _should_stop_gmaps():
                     return None
                 with tracker.lock:
                     gm["websites_visited"] += 1
@@ -919,13 +1219,16 @@ def _fetch_combined_jobs(
             search_scope_clean = str(search_scope or "both").lower().strip()
             discovered_maps_jobs = []
             dup = 0
+            gm_emails_counted = 0
 
-            # Register businesses without websites immediately as POTENTIAL_EMPLOYER (preserving small town initiative targets)
+            # Register businesses without websites immediately as POTENTIAL_EMPLOYER (preserving pre-extracted emails & phones)
             for biz in discovered_raw:
                 if not biz.get("website"):
                     biz["opportunity_type"] = "POTENTIAL_EMPLOYER"
+                    biz["is_verified_vacancy"] = False
                     biz["is_potential_employer"] = True
-                    ref = biz.get("name") or f"gmaps_{abs(hash(biz.get('name', '')))}"
+                    biz["source"] = "Google Maps"
+                    ref = biz.get("maps_url") or biz.get("name") or f"gmaps_{abs(hash(biz.get('name', '')))}"
                     with state_lock:
                         if ref not in seen_refs:
                             seen_refs.add(ref)
@@ -934,14 +1237,15 @@ def _fetch_combined_jobs(
                             verified_count += 1
                     with tracker.lock:
                         gm["potential_employers"] += 1
+                        if biz.get("email"):
+                            gm_emails_counted += 1
 
-            # Process businesses with websites concurrently in verification queue
             from concurrent.futures import as_completed
             businesses_to_verify = [b for b in discovered_raw if b.get("website")]
             with ThreadPoolExecutor(max_workers=6, thread_name_prefix="gmaps-verify") as v_pool:
-                futures = {v_pool.submit(_verify, biz): biz for biz in businesses_to_verify[:60]}
+                futures = {v_pool.submit(_verify, biz): biz for biz in businesses_to_verify[:80]}
                 for fut in as_completed(futures):
-                    if tracker.is_abandoned("google_maps"):
+                    if _should_stop_gmaps():
                         for f in futures:
                             f.cancel()
                         break
@@ -955,8 +1259,7 @@ def _fetch_combined_jobs(
                         continue
 
                     if verified_biz.get("email"):
-                        with tracker.lock:
-                            gm["emails_extracted"] += 1
+                        gm_emails_counted += 1
                         tracker.log(
                             "google_maps",
                             "success",
@@ -964,7 +1267,10 @@ def _fetch_combined_jobs(
                             item=verified_biz,
                         )
 
-                    ref = verified_biz.get("apply_url") or verified_biz.get("website") or verified_biz.get("name")
+                    ref = (verified_biz.get("maps_url") or verified_biz.get("name") or verified_biz.get("company"),
+                           verified_biz.get("job_listing_url") or verified_biz.get("apply_url"),
+                           verified_biz.get("location") or verified_biz.get("address") or verified_biz.get("city"),
+                           str(verified_biz.get("start_date") or ""))
 
                     if mode_clean == "arbeit":
                         accept = True
@@ -995,9 +1301,6 @@ def _fetch_combined_jobs(
                             unconfirmed_maps_companies.append(verified_biz)
                             continue
 
-                    if not accept:
-                        continue
-                    # Stream directly into shared jobs collection progressively
                     with state_lock:
                         if ref and ref not in seen_refs:
                             seen_refs.add(ref)
@@ -1007,11 +1310,14 @@ def _fetch_combined_jobs(
                         elif ref:
                             dup += 1
 
-            search_cache["unconfirmed_maps_companies"] = unconfirmed_maps_companies
-
             with tracker.lock:
-                gm["is_completed"] = True
-                gm["resume_status"] = "completed"
+                gm["emails_extracted"] = max(gm.get("emails_extracted", 0), gm_emails_counted)
+                gm["checkpoint_id"] = search_checkpoint_id
+                if not _should_stop_gmaps():
+                    gm["is_completed"] = True
+                    gm["resume_status"] = "completed"
+
+            search_cache["unconfirmed_maps_companies"] = unconfirmed_maps_companies
 
             success_stage = (
                 f"Google Maps: {verified_count} businesses verified across {gm.get('municipalities_covered', 0)} municipalities"
@@ -1059,7 +1365,20 @@ def _fetch_combined_jobs(
                         tracker.finish_portal(key, f"{key} crashed: {exc}", error=exc)
 
                 if tracker.check_timeouts():
+                    if _source_options and cancel_event is not None:
+                        cancel_event.set()
+                        if active_gmaps_scraper:
+                            active_gmaps_scraper.cancel()
                     pending_futures = {f for f in pending_futures if not tracker.is_abandoned(future_map[f])}
+
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        active_gmaps_scraper.cancel()
+                    except Exception:
+                        pass
+                    for fut in list(pending_futures):
+                        fut.cancel()
+                    break
 
                 # Safety net: a worker whose portal already reached a terminal state is no longer awaited.
                 pending_futures = {
@@ -1080,7 +1399,7 @@ def _fetch_combined_jobs(
                     tracker.emit_progress("all", hb_stage, status="heartbeat")
         finally:
             # Never block on abandoned (timed-out) workers.
-            executor.shutdown(wait=False)
+            executor.shutdown(wait=bool(_source_options))
 
     # Smart relevance ranking on collected jobs (after all portals have finished)
     if "google_maps" in active_keys:

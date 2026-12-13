@@ -394,10 +394,14 @@ class TestJobScoutAutonomousFeatures(unittest.TestCase):
         """Verifies Conductor Flask blueprint routes and JSON responses."""
         client = app.test_client()
 
-        # 1. Page route renders SPA shell with conductor section
+        # 1. The removed page and its alias are unavailable; stored integrations remain.
         page_res = client.get("/conductor")
-        self.assertEqual(page_res.status_code, 200)
-        self.assertIn(b'data-section="conductor"', page_res.data)
+        self.assertEqual(page_res.status_code, 404)
+        self.assertEqual(client.get("/autopilot").status_code, 404)
+        home = client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertNotIn(b'data-section="conductor"', home.data)
+        self.assertNotIn(b'data-section-link="conductor"', home.data)
 
         # 2. Status API
         status_res = client.get("/api/conductor/status")

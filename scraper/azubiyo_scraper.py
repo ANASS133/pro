@@ -141,18 +141,22 @@ class AzubiyoScraper:
         self,
         keyword: str = "",
         location: str = "",
-        max_jobs: int = 60,
+        max_jobs: Optional[int] = None,
+        progress_callback=None,
+        should_stop=None,
     ) -> List[Dict]:
         """
-        Fetches apprenticeship positions from Azubiyo.de.
-        Extracts titles, companies, locations, start dates, salaries, and application links.
-        Applies relevance validation to avoid returning unrelated professions or distant locations.
+        Fetches apprenticeship positions from Azubiyo.de across all available pages until
+        no new vacancies appear, source limit/rate limit, cancellation, or optional max_jobs.
         """
         from .search_filter_engine import is_profession_relevant
 
         candidate_urls = self.build_candidate_urls(keyword, location)
         all_jobs: List[Dict] = []
         seen_refs = set()
+        effective_limit: Optional[int] = int(max_jobs) if (max_jobs is not None and int(max_jobs) > 0) else None
+        stop_reason = "exhausted"
+        stop_note = ""
 
         search_kw = str(keyword or "").strip()
 
@@ -160,26 +164,37 @@ class AzubiyoScraper:
             "Azubiyo fetch start: keyword='%s', location='%s', max_jobs=%s",
             keyword,
             location,
-            max_jobs,
+            effective_limit if effective_limit is not None else "unlimited",
         )
 
-        max_pages = max(1, min(15, (int(max_jobs or 60) // 15) + 2))
-
+        pages_fetched = 0
         for target_url in candidate_urls:
-            if len(all_jobs) >= max_jobs:
+            if effective_limit is not None and len(all_jobs) >= effective_limit:
+                break
+            if callable(should_stop) and should_stop():
+                stop_reason = "cancelled"
                 break
 
             url_found_any = False
-            for page in range(1, max_pages + 1):
-                if len(all_jobs) >= max_jobs:
+            page = 1
+            while True:
+                if effective_limit is not None and len(all_jobs) >= effective_limit:
+                    break
+                if callable(should_stop) and should_stop():
+                    stop_reason = "cancelled"
+                    stop_note = f"Stopped early at page {page}."
                     break
 
                 try:
                     req_params = {"page": page} if page > 1 else None
                     logger.info("Trying Azubiyo URL: %s (page=%s)", target_url, page)
-                    resp = self.session.get(target_url, params=req_params, timeout=12)
+                    resp = self.session.get(target_url, params=req_params, timeout=15)
                     resp.encoding = "utf-8"
 
+                    if resp.status_code == 429:
+                        stop_reason = "rate_limited"
+                        stop_note = f"Azubiyo rate limit (HTTP 429) at page {page}; results may be partial."
+                        break
                     if resp.status_code != 200:
                         logger.debug("Azubiyo URL %s page %s returned HTTP %s", target_url, page, resp.status_code)
                         break
@@ -212,24 +227,44 @@ class AzubiyoScraper:
                         all_jobs.append(job)
                         new_jobs_count += 1
                         url_found_any = True
-                        if len(all_jobs) >= max_jobs:
+                        if effective_limit is not None and len(all_jobs) >= effective_limit:
+                            stop_reason = "custom_limit"
+                            stop_note = f"Stopped at custom limit ({effective_limit} vacancies)."
                             break
 
+                    pages_fetched += 1
                     logger.info("Found %s total valid jobs from %s (page=%s)", len(all_jobs), target_url, page)
+                    if callable(progress_callback):
+                        try:
+                            progress_callback({"page": pages_fetched, "total_fetched": len(all_jobs), "page_jobs": new_jobs_count})
+                        except Exception:
+                            pass
 
-                    if new_jobs_count == 0 or len(all_jobs) >= max_jobs:
+                    if new_jobs_count == 0 or (effective_limit is not None and len(all_jobs) >= effective_limit):
                         break
 
+                    page += 1
                     time.sleep(0.25)
 
                 except Exception as exc:
+                    stop_reason = "source_error"
+                    stop_note = f"Azubiyo stopped at page {page}: {exc}"
                     logger.warning("Error querying Azubiyo URL %s page %s: %s", target_url, page, exc)
                     break
 
-            if len(all_jobs) >= max_jobs or (url_found_any and not target_url.endswith("/aktuelle-ausbildungsplaetze/")):
+            if (effective_limit is not None and len(all_jobs) >= effective_limit) or (
+                url_found_any and not target_url.endswith("/aktuelle-ausbildungsplaetze/")
+            ):
                 break
 
         self.total_jobs_fetched = len(all_jobs)
+        self.coverage_info = {
+            "stop_reason": stop_reason,
+            "note": stop_note,
+            "pages_fetched": pages_fetched,
+            "total_fetched": self.total_jobs_fetched,
+            "custom_limit": effective_limit,
+        }
         logger.info("Azubiyo fetch completed. Total jobs: %s", self.total_jobs_fetched)
         return all_jobs
 

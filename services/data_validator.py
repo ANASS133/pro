@@ -11,8 +11,8 @@ Provides strict, reusable validation and sanitization for:
 
 import logging
 import re
-from typing import Optional, Set, Tuple
-from urllib.parse import urlparse, urlunparse
+from typing import Optional, Tuple
+from urllib.parse import urlparse
 
 try:
     import phonenumbers
@@ -502,11 +502,6 @@ def sanitize_contact_person(raw_name: Optional[str]) -> Tuple[bool, str, str]:
     return True, cleaned_full_name, ""
 
 
-def validate_contact_person(raw_name: Optional[str]) -> Tuple[bool, str, str]:
-    """Alias for sanitize_contact_person."""
-    return sanitize_contact_person(raw_name)
-
-
 # =============================================================================
 # 4. APPLICATION URL VALIDATION
 # =============================================================================
@@ -546,6 +541,14 @@ def validate_application_url(
     parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False, "", "Invalid URL scheme or missing hostname"
+
+    # Login, signup, registration and authentication pages are never application links
+    # (e.g. https://www.linkedin.com/signup/cold-join?session_redirect=...).
+    from services.contact_quality import auth_or_signup_reason
+    # Employer-portal login entries stay valid here; record-level rules decide them.
+    auth_reason = auth_or_signup_reason(raw, allow_employer_login=True)
+    if auth_reason:
+        return False, "", f"Authentication/registration page is not an application link ({auth_reason})"
 
     netloc = (parsed.netloc or "").lower()
     path = (parsed.path or "").strip("/")

@@ -12,8 +12,7 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
 
     def test_app_shell_simplified_structure(self):
         """Verify the simplified search structure in templates/app_shell.html."""
-        with open("templates/app_shell.html", "r", encoding="utf-8") as f:
-            html = f.read()
+        html = self.client.get("/").get_data(as_text=True)
 
         # 1. Primary visible search inputs
         self.assertIn('id="keyword"', html)
@@ -23,8 +22,8 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
 
         # 2. Search Source options inside the form
         self.assertIn('value="all"', html)
-        self.assertIn('value="job_portals"', html)
-        self.assertIn('value="google_maps"', html)
+        self.assertIn('data-source-preset="job_portals"', html)
+        self.assertIn('data-source-preset="google_maps"', html)
 
         # 3. AI Employer Detection section (minimal & elegant)
         self.assertIn('id="ai_employer_detection_section"', html)
@@ -83,14 +82,15 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
         res_typo = profession_intelligence.classify_profession("fachinforamtiker", "Hamburg")
         self.assertEqual(res_typo.get("normalized_profession"), "Fachinformatiker")
 
+    @patch("services.linkedin_jobspy_scraper.LinkedInJobSpyScraper.fetch_jobs", return_value=[])
     @patch("scraper.ihk_scraper.IhkScraper.fetch_jobs", return_value=[])
     @patch("scraper.aubi_plus_scraper.AubiPlusScraper.fetch_jobs", return_value=[])
     @patch("scraper.azubiyo_scraper.AzubiyoScraper.fetch_jobs", return_value=[])
     @patch("scraper.ausbildung_de_scraper.AusbildungDeScraper.fetch_jobs", return_value=[])
-    @patch("scraper.overpass_scraper.OverpassBusinessScraper.search_businesses")
+    @patch("services.gosom_maps_scraper.GosomMapsScraper.search_businesses")
     @patch("scraper.enhanced_api_scraper.EnhancedJobScraper.fetch_all_jobs")
     def test_job_portals_only_search(
-        self, mock_fetch_aa, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk
+        self, mock_fetch_aa, mock_overpass, mock_ausb_de, mock_azubiyo, mock_aubi, mock_ihk, mock_li
     ):
         """Test search with source='job_portals'."""
         mock_fetch_aa.return_value = [
@@ -106,7 +106,7 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
         self.assertTrue(mock_fetch_aa.called)
         self.assertFalse(mock_overpass.called, "Google Maps/Overpass should NOT be executed when source is job_portals")
 
-    @patch("scraper.overpass_scraper.OverpassBusinessScraper.search_businesses")
+    @patch("services.gosom_maps_scraper.GosomMapsScraper.search_businesses")
     @patch("scraper.google_maps_ausbildung_verifier.GoogleMapsAusbildungVerifier.verify_business")
     def test_google_maps_only_search_with_custom_categories(self, mock_verify, mock_overpass):
         """Test search with source='google_maps' and custom_categories parameter."""
@@ -133,7 +133,8 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
         self.assertTrue(len(jobs) >= 1)
         self.assertEqual(jobs[0]["company"], "Custom Agency")
 
-    def test_search_stream_parameter_contracts(self):
+    @patch("routes.search._fetch_combined_jobs", return_value=[])
+    def test_search_stream_parameter_contracts(self, mock_fetch):
         """Test /api/search/stream endpoint accepts the simplified parameters."""
         response = self.client.get(
             "/api/search/stream?keyword=Koch&location=Köln&source=all&mode=ausbildung&radius=10&auto_categories=true"
@@ -141,6 +142,7 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
         # Endpoint returns an SSE stream (200 OK)
         self.assertEqual(response.status_code, 200)
         self.assertTrue("text/event-stream" in response.content_type)
+        response.close()
 
 
 if __name__ == "__main__":

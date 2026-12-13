@@ -11,7 +11,7 @@ from scraper.email_pattern_guesser import EmailPatternGuesser
 from scraper.fast_web_crawler import FastWebCrawler
 from scraper.hook_generator import DynamicHookGenerator
 from scraper.impressum_extractor import ImpressumExtractor
-from scraper.overpass_scraper import OverpassBusinessScraper
+from services.gosom_maps_scraper import build_german_queries, parse_gosom_record
 
 
 class TestIdea1ContactQualityAndImpressum(unittest.TestCase):
@@ -94,39 +94,27 @@ class TestIdea2FastCrawlerAndOverpass(unittest.TestCase):
         self.assertNotIn("noreply@web-agentur.de", emails)
         self.assertNotIn("tracker@sentry.io", emails)
 
-    def test_overpass_query_builder(self):
-        scraper = OverpassBusinessScraper()
-        query = scraper.build_query(city="Köln", category="handwerk", limit=50)
-        self.assertIn('area["name"="Köln"]', query)
-        self.assertIn("node['craft']", query)
-        self.assertIn("out body 50;", query)
+    def test_gosom_query_builder(self):
+        queries = build_german_queries(profession="Ausbildung als Maurer", location="Köln", max_terms=3, max_cities=1)
+        self.assertGreaterEqual(len(queries), 1)
+        self.assertTrue(any("Köln" in q["query"] for q in queries))
 
-    def test_overpass_elements_parser(self):
-        elements = [
-            {
-                "type": "node",
-                "id": 101,
-                "lat": 50.9375,
-                "lon": 6.9603,
-                "tags": {
-                    "name": "Malerbetrieb Bunt GmbH",
-                    "craft": "painter",
-                    "addr:street": "Farbenweg",
-                    "addr:housenumber": "7",
-                    "addr:postcode": "50678",
-                    "addr:city": "Köln",
-                    "contact:phone": "+49 221 112233",
-                    "contact:email": "info@maler-bunt.de",
-                    "website": "https://www.maler-bunt.de",
-                },
-            }
-        ]
-        scraper = OverpassBusinessScraper()
-        parsed = scraper.parse_elements(elements, default_city="Köln")
-        self.assertEqual(len(parsed), 1)
-        item = parsed[0]
+    def test_gosom_record_parser(self):
+        raw = {
+            "title": "Malerbetrieb Bunt GmbH",
+            "category": "Malerbetrieb",
+            "address": "Farbenweg 7, 50678 Köln, Deutschland",
+            "complete_address": {"street": "Farbenweg 7", "postal_code": "50678", "city": "Köln"},
+            "phone": "+49 221 112233",
+            "emails": ["info@maler-bunt.de"],
+            "web_site": "https://www.maler-bunt.de",
+            "latitude": 50.9375,
+            "longitude": 6.9603,
+        }
+        item = parse_gosom_record(raw, default_city="Köln")
+        self.assertIsNotNone(item)
         self.assertEqual(item["name"], "Malerbetrieb Bunt GmbH")
-        self.assertEqual(item["address"], "Farbenweg 7")
+        self.assertEqual(item["street"], "Farbenweg 7")
         self.assertEqual(item["email"], "info@maler-bunt.de")
         self.assertEqual(item["website"], "https://www.maler-bunt.de")
 

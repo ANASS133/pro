@@ -75,7 +75,6 @@ import queue
 import threading
 from dataclasses import asdict
 from scraper.parallel_domain_engine import (
-    ParallelDomainEngine,
     ProxyMode,
     VPNNetworkDetector,
     create_engine,

@@ -39,11 +39,6 @@ class WhatsAppStoreError(Exception):
     pass
 
 
-class ConcurrencyConflictError(WhatsAppStoreError):
-    """Raised when an operation encounters an optimistic concurrency conflict (e.g. takeover collision)."""
-    pass
-
-
 class WhatsAppStore:
     """Central data access coordinator for WhatsApp conversations and messaging."""
 

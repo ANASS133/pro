@@ -17,7 +17,7 @@ Separates caching into three strictly isolated categories:
 import logging
 import re
 import threading
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -248,9 +248,16 @@ class JobResultCache:
     Never shares data across different job URLs.
     """
 
-    def __init__(self):
+    def __init__(self, persistent_cache=None):
         self._lock = threading.RLock()
         self._entries: Dict[str, Dict[str, Any]] = {}
+        self._persistent = persistent_cache
+
+    def _backing(self):
+        if self._persistent is not None:
+            return self._persistent
+        from services.extraction_cache import get_persistent_extraction_cache
+        return get_persistent_extraction_cache()
 
     @staticmethod
     def make_job_key(job_id: str = "", job_url: str = "") -> str:
@@ -284,6 +291,10 @@ class JobResultCache:
             return None
         with self._lock:
             entry = self._entries.get(key)
+            if entry is None:
+                entry = self._backing().get("job_result", key)
+                if entry is not None:
+                    self._entries[key] = entry
             if not entry:
                 return None
             # Verify company compatibility if both are present
@@ -317,10 +328,13 @@ class JobResultCache:
             if company:
                 stored["company"] = company
             self._entries[key] = stored
+            has_contact = bool(stored.get("email") or stored.get("has_form") or stored.get("direct_application_url"))
+            self._backing().put("job_result", key, stored, is_positive=has_contact)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._backing().clear("job_result")
 
     def __len__(self) -> int:
         with self._lock:
@@ -394,14 +408,21 @@ class EmployerDomainCache:
       will NOT return another employer's contact details if the requesting job belongs to a different company.
     """
 
-    def __init__(self):
+    def __init__(self, persistent_cache=None):
         self._lock = threading.RLock()
         self._cache_by_domain: Dict[str, Dict[str, Any]] = {}
         self._cache_by_company: Dict[str, Dict[str, Any]] = {}
-        self.job_cache = JobResultCache()
+        self._persistent = persistent_cache
+        self.job_cache = JobResultCache(persistent_cache=persistent_cache)
         self.platform_cache = PlatformConfigCache()
         self.hits: int = 0
         self.misses: int = 0
+
+    def _backing(self):
+        if self._persistent is not None:
+            return self._persistent
+        from services.extraction_cache import get_persistent_extraction_cache
+        return get_persistent_extraction_cache()
 
     @staticmethod
     def normalize_domain(url_or_domain: str) -> str:
@@ -459,16 +480,26 @@ class EmployerDomainCache:
 
             # 2. Domain lookup ONLY if domain is a verified official employer domain
             # (never a portal domain, shortener domain, or bare shared ATS domain)
-            if domain and not is_non_employer_domain(domain) and domain in self._cache_by_domain:
-                entry = self._cache_by_domain[domain]
-                if self._companies_are_compatible(company, entry.get("_cached_company", "")):
+            if domain and not is_non_employer_domain(domain):
+                entry = self._cache_by_domain.get(domain)
+                if entry is None:
+                    entry = self._backing().get("employer_domain", domain)
+                    if entry is not None:
+                        self._cache_by_domain[domain] = entry
+                if entry is not None and self._companies_are_compatible(company, entry.get("_cached_company", "")):
                     self.hits += 1
                     return {k: v for k, v in entry.items() if not k.startswith("_")}
 
             # 3. Verified company key lookup
             for c_key in (comp_key, comp_only_key):
-                if c_key and c_key in self._cache_by_company:
-                    entry = self._cache_by_company[c_key]
+                if not c_key:
+                    continue
+                entry = self._cache_by_company.get(c_key)
+                if entry is None:
+                    entry = self._backing().get("employer_company", c_key)
+                    if entry is not None:
+                        self._cache_by_company[c_key] = entry
+                if entry is not None:
                     if require_explicit_or_non_portal and not entry.get("_explicit_override"):
                         # If the caller is on a live job portal and hasn't inspected the job page yet,
                         # do not skip inspecting the job page unless explicitly overridden.
@@ -530,14 +561,22 @@ class EmployerDomainCache:
         emp_website_domain = self.normalize_domain(data.get("employer_website") or "")
 
         with self._lock:
+            backing = self._backing()
             # Never store portal, shortener, or bare shared ATS domains as employer domain keys!
             if domain and not is_non_employer_domain(domain):
                 self._cache_by_domain[domain] = clean_entry
+                backing.put("employer_domain", domain, clean_entry, is_positive=True)
             elif emp_website_domain and not is_non_employer_domain(emp_website_domain):
                 self._cache_by_domain[emp_website_domain] = clean_entry
+                backing.put("employer_domain", emp_website_domain, clean_entry, is_positive=True)
 
             if comp_key:
                 self._cache_by_company[comp_key] = clean_entry
+                backing.put("employer_company", comp_key, clean_entry, is_positive=True)
+            comp_only_key = self.make_company_key(company, "")
+            if comp_only_key and comp_only_key != comp_key:
+                self._cache_by_company[comp_only_key] = clean_entry
+                backing.put("employer_company", comp_only_key, clean_entry, is_positive=True)
 
     def __setitem__(self, key: str, value: Dict[str, Any]) -> None:
         """Dict-style assignment support for backward compatibility and unit tests."""
@@ -570,6 +609,8 @@ class EmployerDomainCache:
         with self._lock:
             self._cache_by_domain.clear()
             self._cache_by_company.clear()
+            self._backing().clear("employer_domain")
+            self._backing().clear("employer_company")
             self.job_cache.clear()
             self.platform_cache.clear()
             self.hits = 0
@@ -590,7 +631,3 @@ def get_employer_cache() -> EmployerDomainCache:
 
 def get_job_cache() -> JobResultCache:
     return _GLOBAL_EMPLOYER_CACHE.job_cache
-
-
-def get_platform_cache() -> PlatformConfigCache:
-    return _GLOBAL_EMPLOYER_CACHE.platform_cache

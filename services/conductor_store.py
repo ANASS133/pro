@@ -559,17 +559,6 @@ class ConductorStore:
                 """, (nid, client_id, channel, notification_type, dedupe_key, content_preview[:200], now))
         return {"id": nid, "client_id": client_id, "notification_type": notification_type, "dedupe_key": dedupe_key, "created_at": now}
 
-    def list_notifications(self, client_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
-        conn = self._get_connection()
-        if client_id:
-            rows = conn.execute(
-                "SELECT * FROM sent_notifications WHERE client_id = ? ORDER BY created_at DESC LIMIT ?",
-                (client_id, limit)
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT * FROM sent_notifications ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(r) for r in rows]
-
     # --- Operational Event Logs ---
 
     def log_event(self, level: str, module: str, message: str, client_id: str = ""):

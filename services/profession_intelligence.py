@@ -11,7 +11,7 @@ Key features:
 4. Comprehensive offline taxonomy for instant (<5ms) deterministic classification.
 5. AI fallback via Central AI Provider Manager (OpenAI / Gemini) for unknown professions.
 6. Thread-safe persistent JSON cache in data/profession_intelligence_cache.json.
-7. Generates location-aware Google Maps search terms & OpenStreetMap tags.
+7. Generates location-aware German Google Maps search terms.
 """
 
 import difflib
@@ -20,7 +20,8 @@ import logging
 import re
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Union
+from services.profession_query_matching import normalize_profession_input, resolve_maps_profession, is_specific_employer_term
 
 logger = logging.getLogger(__name__)
 
@@ -217,7 +218,7 @@ MULTILINGUAL_MAP = {
 # - sector: German occupational sector
 # - synonyms: list of alternative job/specialization titles
 # - employer_categories: list of dicts with category, relevance (0.0-1.0),
-#   search_term (for Maps), and osm_tags (for Overpass API).
+#   and search_term (for Google Maps).
 # ---------------------------------------------------------------------------
 
 PROFESSION_TAXONOMY: Dict[str, Dict[str, Any]] = {
@@ -1058,6 +1059,7 @@ class ProfessionIntelligence:
             return ""
 
         text = raw_input.strip()
+        text = normalize_profession_input(text)
 
         # Remove prefix variants (case-insensitive)
         for pat in PROFESSION_PREFIXES:
@@ -1145,6 +1147,23 @@ class ProfessionIntelligence:
         canonical_name = self.correct_spelling_and_typos(cleaned)
         cache_key = cleaned.lower()
 
+        # Catalog-specific Maps mappings take priority over broad taxonomy and
+        # old cached AI/heuristic results (e.g. Pflegefachassistent).
+        entry = resolve_maps_profession(raw_query) or resolve_maps_profession(canonical_name)
+        if entry:
+            from services.gosom_maps_scraper import PROFESSION_GMAPS_QUERIES
+            terms = list(PROFESSION_GMAPS_QUERIES[entry["id"]])
+            sectors = {"pflege": "Gesundheitswesen & Pflege", "it": "IT & Software",
+                       "gastronomie": "Gastronomie & Hotellerie", "logistik": "Logistik & Transport",
+                       "technik": "Elektrotechnik & Industrie", "handel_buero": "Handel & Büro",
+                       "bau_handwerk": "Bau & Handwerk", "lebensmittel": "Lebensmittel",
+                       "labor_natur_medien": "Labor, Natur & Medien"}
+            return {"input": raw_query, "normalized_profession": entry["title"].removeprefix("Ausbildung als "),
+                    "catalog_id": entry["id"], "sector": PROFESSION_TAXONOMY.get(canonical_name, {}).get("sector") or sectors[entry["category"]],
+                    "synonyms": PROFESSION_TAXONOMY.get(canonical_name, {}).get("synonyms", []),
+                    "employer_categories": [{"category": term, "search_term": term, "relevance": 1.0} for term in terms],
+                    "source": "profession_gmaps_queries"}
+
         # Step 2: Check deterministic local taxonomy first
         if canonical_name in PROFESSION_TAXONOMY:
             tax_entry = PROFESSION_TAXONOMY[canonical_name]
@@ -1164,8 +1183,11 @@ class ProfessionIntelligence:
         with self.lock:
             if cache_key in self._cache:
                 cached_entry = dict(self._cache[cache_key])
-                cached_entry["input"] = raw_query
-                return cached_entry
+                valid_cached_categories = all(is_specific_employer_term(c.get("search_term") or c.get("category"), cleaned)
+                                              for c in cached_entry.get("employer_categories", []))
+                if cached_entry.get("source") != "heuristic_fallback" and valid_cached_categories:
+                    cached_entry["input"] = raw_query
+                    return cached_entry
 
         # Step 4: Fallback to Central AI Provider Manager (if enabled)
         if use_ai:
@@ -1234,7 +1256,7 @@ class ProfessionIntelligence:
                 syns = [str(s).strip() for s in data.get("synonyms", []) if s]
                 cats = []
                 for c in data.get("employer_categories", []):
-                    if isinstance(c, dict) and c.get("category"):
+                    if isinstance(c, dict) and c.get("category") and is_specific_employer_term(c.get("search_term") or c["category"], cleaned):
                         cats.append({
                             "category": str(c.get("category")).strip(),
                             "relevance": float(c.get("relevance", 0.9)),
@@ -1260,33 +1282,15 @@ class ProfessionIntelligence:
         """
         Deterministic heuristic generator when AI is disabled and profession is not in taxonomy.
         """
-        title = cleaned.capitalize() if cleaned else "Fachkraft"
+        title = cleaned
         return {
             "input": raw_query,
             "normalized_profession": title,
             "sector": "Allgemeines Gewerbe & Dienstleistungen",
             "synonyms": [title],
-            "employer_categories": [
-                {
-                    "category": f"{title} Fachbetrieb",
-                    "relevance": 1.0,
-                    "search_term": f"{title} Fachbetrieb Meisterbetrieb",
-                    "osm_tags": ["node['craft']", "way['craft']"],
-                },
-                {
-                    "category": f"{title} Dienstleister & Unternehmen",
-                    "relevance": 0.95,
-                    "search_term": f"{title} Unternehmen Firma Dienstleistung",
-                    "osm_tags": ["node['office']", "way['office']"],
-                },
-                {
-                    "category": "Fachabteilung / Spezialbetrieb",
-                    "relevance": 0.85,
-                    "search_term": f"{title} Service Zentrum",
-                    "osm_tags": ["node['office'='company']"],
-                },
-            ],
-            "source": "heuristic_fallback",
+            "employer_categories": [],
+            "needs_custom_categories": True,
+            "source": "unresolved",
         }
 
     # -------------------------------------------------------------------------
@@ -1297,13 +1301,13 @@ class ProfessionIntelligence:
         self,
         profession_query: str,
         location: str = "",
-        max_categories: int = 5,
+        max_categories: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Returns location-aware search queries for Google Maps & Overpass.
+        Returns location-aware search queries for Google Maps Scraper.
         Example for 'Ausbildung als Koch' in 'Berlin':
         [
-          {"category": "Restaurant", "query": "Restaurant Berlin", "relevance": 1.0, ...},
+          {"category": "Restaurant", "query": "Restaurant Gaststätte Berlin", "relevance": 1.0, ...},
           {"category": "Hotel & Gastgewerbe", "query": "Hotel Restaurant Gasthof Berlin", ...}
         ]
         """
@@ -1311,7 +1315,8 @@ class ProfessionIntelligence:
         loc_suffix = f" {location.strip()}" if location.strip() else ""
         results = []
 
-        for item in classification.get("employer_categories", [])[:max_categories]:
+        categories = classification.get("employer_categories", [])
+        for item in (categories if max_categories is None else categories[:max_categories]):
             clean_term = item.get("search_term") or item.get("category")
             full_query = f"{clean_term}{loc_suffix}".strip()
             results.append({
@@ -1319,25 +1324,11 @@ class ProfessionIntelligence:
                 "relevance": item.get("relevance", 1.0),
                 "query": full_query,
                 "raw_search_term": clean_term,
-                "osm_tags": item.get("osm_tags", []),
                 "sector": classification.get("sector"),
                 "normalized_profession": classification.get("normalized_profession"),
             })
 
         return results
-
-    def get_osm_tags_for_profession(self, profession_query: str) -> List[str]:
-        """
-        Extracts all relevant OpenStreetMap tags for Overpass API.
-        """
-        classification = self.classify_profession(profession_query)
-        tags: Set[str] = set()
-        for item in classification.get("employer_categories", []):
-            for t in item.get("osm_tags", []):
-                tags.add(t)
-
-        return list(tags) if tags else ["node['office']", "node['craft']"]
-
 
     def _init_global_category_index(self):
         """Builds an exhaustive category-to-OSM index across all taxonomy entries."""
@@ -1398,10 +1389,10 @@ class ProfessionIntelligence:
         profession_context: Optional[Union[Dict[str, Any], str]] = None,
     ) -> List[str]:
         """
-        Resolves a single employer category name into its designated OpenStreetMap tags.
-        Reuses existing profession taxonomy and precomputed employer-category OSM tags.
+        Resolves a single employer category name into structured taxonomy tags.
+        Reuses existing profession taxonomy entries.
         Never reclassifies category names as professions.
-        Returns [] if category cannot be resolved (no dangerous generic fallbacks).
+        Returns [] if category cannot be resolved (no generic fallbacks).
         """
         clean_name = str(category_name or "").strip()
         if not clean_name:
@@ -1464,7 +1455,7 @@ class ProfessionIntelligence:
         profession_context: Optional[Union[Dict[str, Any], str]] = None,
     ) -> Dict[str, Any]:
         """
-        Resolves a list of employer category names into deduplicated OpenStreetMap tags.
+        Resolves a list of employer category names into deduplicated taxonomy tags.
         Supports all selected categories without arbitrary truncation.
         Returns:
             {

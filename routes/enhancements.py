@@ -11,8 +11,8 @@ from flask import Blueprint, jsonify, request
 from email_sender.follow_up import FollowUpManager
 from email_sender.spam_analyzer import SpamScoreAnalyzer
 from scraper.fast_web_crawler import FastWebCrawler
-from scraper.overpass_scraper import OverpassBusinessScraper
 from scraper.tech_detector import TechDetector
+from services.gosom_maps_scraper import GosomMapsScraper, clamp_concurrency, clamp_depth
 
 logger = logging.getLogger(__name__)
 
@@ -124,22 +124,34 @@ def api_draft_follow_up():
     })
 
 
-@enhancements_bp.route("/api/scraper/overpass", methods=["POST"])
-def api_search_overpass():
-    """Search businesses via OpenStreetMap Overpass without browser overhead."""
+@enhancements_bp.route("/api/scraper/google-maps", methods=["POST"])
+def api_search_google_maps():
+    """Search businesses via gosom/google-maps-scraper."""
     data = request.get_json(silent=True) or {}
     city = str(data.get("city") or "").strip()
-    category = str(data.get("category") or "handwerk").strip()
+    profession = str(data.get("profession") or data.get("category") or "handwerk").strip()
     limit = min(int(data.get("limit") or 50), 200)
+    concurrency = clamp_concurrency(data.get("concurrency"), default=2)
+    depth = clamp_depth(data.get("depth"), default=1)
+    extract_emails = bool(data.get("extract_emails", True))
 
     if not city:
         return jsonify({"success": False, "message": "Bitte eine Stadt angeben"}), 400
 
-    scraper = OverpassBusinessScraper()
-    businesses = scraper.search_businesses(city=city, category=category, limit=limit)
+    scraper = GosomMapsScraper(concurrency=concurrency, depth=depth)
+    businesses = scraper.search_businesses(
+        city=city,
+        category=profession,
+        limit=limit,
+        concurrency=concurrency,
+        depth=depth,
+        extract_emails=extract_emails,
+        profession_context=profession,
+    )
 
     return jsonify({
         "success": True,
+        "engine": "gosom/google-maps-scraper",
         "count": len(businesses),
         "businesses": businesses,
     })

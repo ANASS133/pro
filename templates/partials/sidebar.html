@@ -10,7 +10,7 @@
                     <span class="brand-title">JobScout</span>
                     <span class="brand-sub" id="system-status-indicator">
                         <span class="status-dot"></span>
-                        <span class="status-label">Online</span>
+                        <span class="status-label">Checking backend…</span>
                     </span>
                 </div>
                 <button type="button" class="sidebar-toggle" id="sidebar-collapse-btn" title="Collapse Sidebar"
@@ -70,14 +70,6 @@
 
                 <div class="nav-group">
                     <span class="nav-group-label">Management</span>
-                    <a href="{{ url_for('conductor.conductor_page') }}" data-section-link="conductor"
-                        title="JobScout Conductor (Autopilot)">
-                        <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
-                            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-                        </svg>
-                        <span class="nav-text">Conductor</span>
-                    </a>
                     <a href="{{ url_for('dashboard') }}" data-section-link="dashboard" title="Dashboard">
                         <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none"
                             stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -143,5 +135,50 @@
                     <div class="live-widget-bar" id="sidebar-job-fill" style="width: 0%"></div>
                 </div>
                 <div class="live-widget-meta" id="sidebar-job-meta">Processing...</div>
+            </div>
+
+            <div class="sidebar-sys-monitor" id="sidebar-system-monitor" aria-label="System Monitor">
+                <div class="sys-mon-header">
+                    <span class="sys-mon-title">
+                        <span class="sys-mon-dot" id="sys-mon-dot"></span>
+                        <span>System Monitor</span>
+                    </span>
+                    <span class="sys-mon-workers" id="sys-mon-workers-badge" title="Active scraper workers">0 W</span>
+                </div>
+
+                <div class="sys-mon-metric">
+                    <div class="sys-mon-row">
+                        <span class="sys-mon-label">RAM</span>
+                        <span class="sys-mon-value" id="sys-mon-ram-text">-- / -- GB</span>
+                    </div>
+                    <div class="sys-mon-track">
+                        <div class="sys-mon-bar is-low" id="sys-mon-ram-bar" style="width: 0%"></div>
+                    </div>
+                </div>
+
+                <div class="sys-mon-metric">
+                    <div class="sys-mon-row">
+                        <span class="sys-mon-label">CPU</span>
+                        <span class="sys-mon-value" id="sys-mon-cpu-text">--%</span>
+                    </div>
+                    <div class="sys-mon-track">
+                        <div class="sys-mon-bar is-low" id="sys-mon-cpu-bar" style="width: 0%"></div>
+                    </div>
+                </div>
+
+                <div class="sys-mon-breakdown">
+                    <div class="sys-mon-stat" title="JobScout Flask process RAM">
+                        <span class="sys-mon-stat-label">App</span>
+                        <span class="sys-mon-stat-val" id="sys-mon-app-ram">-- MB</span>
+                    </div>
+                    <div class="sys-mon-stat" title="Combined RAM of scraper subprocesses and browser instances">
+                        <span class="sys-mon-stat-label">Scrapers</span>
+                        <span class="sys-mon-stat-val" id="sys-mon-scraper-ram">-- MB</span>
+                    </div>
+                    <div class="sys-mon-stat" title="Active scraper workers">
+                        <span class="sys-mon-stat-label">Workers</span>
+                        <span class="sys-mon-stat-val" id="sys-mon-workers-count">0</span>
+                    </div>
+                </div>
             </div>
         </aside>

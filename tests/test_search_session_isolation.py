@@ -32,6 +32,9 @@ from app import (
 class TestSearchSessionIsolation(unittest.TestCase):
 
     def setUp(self):
+        worker = patch("app._run_auto_extraction_job")
+        worker.start()
+        self.addCleanup(worker.stop)
         self.client = app.test_client()
         self.search_a_run_id = "run_test_search_a_123"
         self.search_b_run_id = "run_test_search_b_456"
@@ -74,7 +77,7 @@ class TestSearchSessionIsolation(unittest.TestCase):
 
     def test_search_run_id_assignment_and_runs_cache(self):
         """Every search assigns or accepts a unique search_run_id and stores isolated records."""
-        with patch("app._fetch_combined_jobs") as mock_fetch:
+        with patch("routes.search._fetch_combined_jobs") as mock_fetch:
             mock_fetch.return_value = (self.jobs_a[:10], {"total": 10})
             resp = self.client.get(f"/api/search?keyword=Hotel&location=Berlin&search_run_id={self.search_a_run_id}")
             self.assertEqual(resp.status_code, 200)
@@ -300,7 +303,7 @@ class TestSearchSessionIsolation(unittest.TestCase):
         # 2. Download Search results for Run B
         resp_b = self.client.get(f"/api/search/download?search_run_id={self.search_b_run_id}&filter=all")
         self.assertEqual(resp_b.status_code, 200)
-        df_b = pd.read_excel(io.BytesIO(resp_b.data))
+        df_b = pd.concat(pd.read_excel(io.BytesIO(resp_b.data), sheet_name=[0, 1, 2]).values())
         self.assertIn("dev@bytecorp.test", df_b["email"].dropna().tolist())
         self.assertNotIn("hotel_a@test.de", df_b["email"].dropna().tolist())
 

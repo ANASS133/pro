@@ -19,8 +19,6 @@
         "/ai-settings": "ai-settings",
         "/ki-einstellungen": "ai-settings",
         "/whatsapp": "whatsapp",
-        "/conductor": "conductor",
-        "/autopilot": "conductor",
     };
 
     const sectionToRoute = {
@@ -34,7 +32,6 @@
         autofill: "/autofill",
         "ai-settings": "/ai-settings",
         whatsapp: "/whatsapp",
-        conductor: "/conductor",
     };
 
     const titleBySection = {
@@ -48,7 +45,6 @@
         autofill: "JobScout | Autofill Hub",
         "ai-settings": "JobScout | AI Settings",
         whatsapp: "JobScout | WhatsApp AI Center",
-        conductor: "JobScout | Conductor Autopilot",
     };
 
     const sections = Array.from(document.querySelectorAll("[data-section]"));
@@ -84,9 +80,6 @@
             : { show() {}, hide() {} },
         whatsapp: typeof factories.createWhatsAppSection === "function"
             ? factories.createWhatsAppSection()
-            : { show() {}, hide() {} },
-        conductor: typeof factories.createConductorSection === "function"
-            ? factories.createConductorSection()
             : { show() {}, hide() {} },
     };
 
@@ -194,28 +187,120 @@
         }
     }
 
-    // Health Status Check
-    const statusIndicator = document.getElementById("system-status-indicator");
-    if (statusIndicator) {
-        fetch("/api/health")
-            .then((res) => res.json())
-            .then((data) => {
-                const dot = statusIndicator.querySelector(".status-dot");
-                const label = statusIndicator.querySelector(".status-label");
-                if (data && data.status === "healthy") {
-                    if (dot) dot.style.background = "#10b981";
-                    if (label) label.textContent = "Online";
-                } else {
-                    if (dot) dot.style.background = "#f59e0b";
-                    if (label) label.textContent = "Warnung";
+    // Continuous backend liveness is owned by backend-health.js, independently of SSE.
+
+    // Sidebar Real-Time System Monitor (3s polling)
+    const sysMonRoot = document.getElementById("sidebar-system-monitor");
+    if (sysMonRoot) {
+        const dotEl = document.getElementById("sys-mon-dot");
+        const workersBadgeEl = document.getElementById("sys-mon-workers-badge");
+        const ramTextEl = document.getElementById("sys-mon-ram-text");
+        const ramBarEl = document.getElementById("sys-mon-ram-bar");
+        const cpuTextEl = document.getElementById("sys-mon-cpu-text");
+        const cpuBarEl = document.getElementById("sys-mon-cpu-bar");
+        const appRamEl = document.getElementById("sys-mon-app-ram");
+        const scraperRamEl = document.getElementById("sys-mon-scraper-ram");
+        const workersCountEl = document.getElementById("sys-mon-workers-count");
+
+        let sysMonInFlight = false;
+
+        function clampPercent(val) {
+            const num = Number(val);
+            if (!Number.isFinite(num)) return 0;
+            return Math.max(0, Math.min(100, num));
+        }
+
+        function levelClassForPercent(pct) {
+            if (pct > 80) return "is-high";
+            if (pct >= 60) return "is-mid";
+            return "is-low";
+        }
+
+        function formatMegabytes(mbVal) {
+            const mb = Number(mbVal);
+            if (!Number.isFinite(mb) || mb <= 0) return "0 MB";
+            if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+            return `${Math.round(mb)} MB`;
+        }
+
+        function updateBar(barEl, pct) {
+            if (!barEl) return;
+            const clamped = clampPercent(pct);
+            barEl.style.width = `${clamped.toFixed(1)}%`;
+            barEl.classList.remove("is-low", "is-mid", "is-high");
+            barEl.classList.add(levelClassForPercent(clamped));
+        }
+
+        async function pollSystemResources() {
+            if (sysMonInFlight || document.hidden) return;
+            sysMonInFlight = true;
+            try {
+                const res = await fetch("/api/system/resources", { cache: "no-store" });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = await res.json();
+
+                const ramUsed = Number(data?.ram?.used_gb ?? 0);
+                const ramTotal = Number(data?.ram?.total_gb ?? 0);
+                const ramPct = clampPercent(data?.ram?.percent ?? 0);
+                const cpuPct = clampPercent(data?.cpu?.percent ?? 0);
+                const appMb = Number(data?.jobscout?.ram_mb ?? 0);
+                const scraperMb = Number(data?.scrapers?.ram_mb ?? 0);
+                const scraperProcs = Number(data?.scrapers?.process_count ?? 0);
+                const activeWorkers = Number(data?.scrapers?.active_workers ?? 0);
+
+                if (ramTextEl) {
+                    ramTextEl.textContent = `${ramUsed.toFixed(1)}/${ramTotal.toFixed(1)}G (${Math.round(ramPct)}%)`;
+                    ramTextEl.title = `System RAM: ${ramUsed.toFixed(2)} GB / ${ramTotal.toFixed(2)} GB (${ramPct.toFixed(1)}%)`;
                 }
-            })
-            .catch(() => {
-                const dot = statusIndicator.querySelector(".status-dot");
-                const label = statusIndicator.querySelector(".status-label");
-                if (dot) dot.style.background = "#ef4444";
-                if (label) label.textContent = "Offline";
-            });
+                updateBar(ramBarEl, ramPct);
+
+                if (cpuTextEl) {
+                    cpuTextEl.textContent = `${cpuPct.toFixed(1)}%`;
+                }
+                updateBar(cpuBarEl, cpuPct);
+
+                if (appRamEl) {
+                    appRamEl.textContent = formatMegabytes(appMb);
+                }
+                if (scraperRamEl) {
+                    scraperRamEl.textContent = formatMegabytes(scraperMb);
+                    scraperRamEl.parentElement.title = `Scraper subprocesses & browsers: ${formatMegabytes(scraperMb)} (${scraperProcs} proc${scraperProcs === 1 ? "" : "s"})`;
+                }
+                if (workersCountEl) {
+                    workersCountEl.textContent = String(activeWorkers);
+                    workersCountEl.classList.toggle("is-active", activeWorkers > 0);
+                }
+                if (workersBadgeEl) {
+                    workersBadgeEl.textContent = `${activeWorkers} W`;
+                    workersBadgeEl.classList.toggle("is-active", activeWorkers > 0);
+                    workersBadgeEl.title = `${activeWorkers} active scraper worker${activeWorkers === 1 ? "" : "s"}`;
+                }
+                if (dotEl) {
+                    const peak = Math.max(ramPct, cpuPct);
+                    dotEl.classList.remove("is-warn", "is-high", "is-offline");
+                    if (peak > 80) {
+                        dotEl.classList.add("is-high");
+                    } else if (peak >= 60) {
+                        dotEl.classList.add("is-warn");
+                    }
+                }
+            } catch (_err) {
+                if (dotEl) {
+                    dotEl.classList.remove("is-warn", "is-high");
+                    dotEl.classList.add("is-offline");
+                }
+            } finally {
+                sysMonInFlight = false;
+            }
+        }
+
+        pollSystemResources();
+        window.setInterval(pollSystemResources, 3000);
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) {
+                pollSystemResources();
+            }
+        });
     }
 
 })();

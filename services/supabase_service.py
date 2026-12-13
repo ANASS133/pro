@@ -95,18 +95,6 @@ class SupabaseService:
             "Accept": "application/json",
         }
 
-    def check_health(self) -> bool:
-        """Verifies connectivity to Supabase REST endpoint."""
-        if not self.base_url or not self.auth_key:
-            return False
-        try:
-            url = f"{self.base_url}/rest/v1/applications?select=id&limit=1"
-            res = self.session.get(url, headers=self._get_headers(), timeout=self.timeout)
-            return res.status_code == 200
-        except Exception as exc:
-            logger.warning("Supabase health check failed: %s", exc)
-            return False
-
     def get_application(self, application_id: str) -> Dict[str, Any]:
         """
         Retrieves a single application record from public.applications by ID.

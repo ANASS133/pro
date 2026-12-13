@@ -58,7 +58,7 @@ class TestProfessionIntelligenceEngine(unittest.TestCase):
 
     def test_fachinformatiker_classification(self):
         res = profession_intelligence.classify_profession("Fachinformatiker Systemintegration")
-        self.assertEqual(res["normalized_profession"], "Fachinformatiker Systemintegration")
+        self.assertEqual(res["normalized_profession"], "Fachinformatiker für Systemintegration")
         self.assertIn("IT", res["sector"])
         cats = [c["category"].lower() for c in res["employer_categories"]]
 
@@ -68,7 +68,7 @@ class TestProfessionIntelligenceEngine(unittest.TestCase):
 
     def test_kfz_mechatroniker_classification(self):
         res = profession_intelligence.classify_profession("Ausbildung als Kfz-Mechatroniker")
-        self.assertEqual(res["normalized_profession"], "Kfz-Mechatroniker")
+        self.assertEqual(res["normalized_profession"], "Kraftfahrzeugmechatroniker")
         self.assertIn("Automobil", res["sector"])
         cats = [c["category"].lower() for c in res["employer_categories"]]
 
@@ -119,28 +119,29 @@ class TestProfessionIntelligenceEngine(unittest.TestCase):
         self.assertEqual(res_fr_dev["normalized_profession"], "Fachinformatiker")
 
     def test_unknown_profession_fallback(self):
-        # Unknown non-taxonomy title: should use AI gateway or heuristic fallback
-        res = profession_intelligence.classify_profession("Quanten-Nanotechnologe Spezialist")
+        # Unresolved input must not generate invented generic business categories.
+        res = profession_intelligence.classify_profession("Quanten-Nanotechnologe Spezialist", use_ai=False)
         self.assertIsNotNone(res)
         self.assertIn("normalized_profession", res)
         self.assertIn("sector", res)
-        self.assertTrue(len(res.get("employer_categories", [])) >= 1)
+        self.assertEqual(res.get("employer_categories"), [])
+        self.assertTrue(res["needs_custom_categories"])
 
     def test_geographic_batching_empty_and_state(self):
         # Empty city -> nationwide batching across German metropolitan hubs
         plan_empty = geographic_batching.resolve_targets("")
-        self.assertEqual(plan_empty["scope"], "nationwide_sample")
+        self.assertEqual(plan_empty["scope"], "nationwide_comprehensive")
         self.assertTrue(len(plan_empty["targets"]) >= 3)
         self.assertIn("Berlin", plan_empty["targets"])
         self.assertIn("Hamburg", plan_empty["targets"])
 
         # None -> same as empty
         plan_none = geographic_batching.resolve_targets(None)
-        self.assertEqual(plan_none["scope"], "nationwide_sample")
+        self.assertEqual(plan_none["scope"], "nationwide_comprehensive")
 
         # 'Deutschland' -> nationwide batching
         plan_de = geographic_batching.resolve_targets("Deutschland")
-        self.assertEqual(plan_de["scope"], "nationwide_sample")
+        self.assertEqual(plan_de["scope"], "nationwide_comprehensive")
 
         # Federal state 'Bayern'
         plan_bayern = geographic_batching.resolve_targets("Bayern")

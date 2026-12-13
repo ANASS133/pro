@@ -17,16 +17,137 @@
                         </div>
                     </div>
 
+                    <details class="ab-discovery-panel ab-discovery-panel--ba" id="ba-discovery-panel">
+                        <summary class="ab-discovery-summary">
+                            <span class="ab-discovery-title-wrap">
+                                <span class="ab-discovery-badge ab-discovery-badge--ba">BundesAPI</span>
+                                <span class="ab-discovery-title">Arbeitsagentur Ausbildung Discovery</span>
+                            </span>
+                            <svg class="ab-discovery-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                        </summary>
+                        <div class="ab-discovery-body">
+                            <p id="ba-access-status" class="ab-discovery-status" role="status">Checking availability…</p>
+                            <form id="ba-discovery-form" class="ab-discovery-form">
+                                <div class="ab-discovery-fields">
+                                    <label class="ab-discovery-field">
+                                        <span>Ausbildung</span>
+                                        <select id="ba-category"><option value="">All 48 categories</option></select>
+                                    </label>
+                                    <label class="ab-discovery-field">
+                                        <span>Location</span>
+                                        <input id="ba-location" placeholder="All Germany">
+                                    </label>
+                                    <label class="ab-discovery-field">
+                                        <span>Starts from</span>
+                                        <input id="ba-start" type="date" value="2027-01-01" required>
+                                    </label>
+                                    <label class="ab-discovery-field">
+                                        <span>Result limit</span>
+                                        <input id="ba-limit" type="number" min="1" value="" placeholder="All available (no local limit)">
+                                    </label>
+                                </div>
+                                <div class="ab-discovery-checks">
+                                    <label class="ab-discovery-check">
+                                        <input id="ba-unknown-start" type="checkbox">
+                                        <span>Include unknown start dates</span>
+                                    </label>
+                                </div>
+                                <div class="ab-discovery-actions">
+                                    <button id="ba-start-button" class="ab-discovery-btn ab-discovery-btn--primary" type="submit" disabled>Discover vacancies</button>
+                                    <button id="ba-cancel" class="ab-discovery-btn ab-discovery-btn--secondary" type="button" disabled>Cancel</button>
+                                    <button id="ba-resume" class="ab-discovery-btn ab-discovery-btn--secondary" type="button" disabled>Resume</button>
+                                    <button id="ba-enrich" class="ab-discovery-btn ab-discovery-btn--secondary" type="button" disabled>Extract employer contacts</button>
+                                    <a id="ba-download" class="ab-discovery-btn ab-discovery-btn--export" hidden>Download Excel</a>
+                                </div>
+                            </form>
+                            <p id="ba-progress" class="ab-discovery-progress" role="status" aria-live="polite"></p>
+                        </div>
+                    </details>
+
+                    <details class="ab-discovery-panel ab-discovery-panel--li" id="li-discovery-panel">
+                        <summary class="ab-discovery-summary">
+                            <span class="ab-discovery-title-wrap">
+                                <span class="ab-discovery-badge ab-discovery-badge--li">JobSpy • LinkedIn Only</span>
+                                <span class="ab-discovery-title">LinkedIn Ausbildung Discovery</span>
+                            </span>
+                            <svg class="ab-discovery-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                        </summary>
+                        <div class="ab-discovery-body">
+                            <p id="li-access-status" class="ab-discovery-status" role="status">Checking JobSpy LinkedIn status…</p>
+                            <form id="li-discovery-form" class="ab-discovery-form">
+                                <div class="ab-discovery-fields">
+                                    <label class="ab-discovery-field">
+                                        <span>Ausbildung</span>
+                                        <select id="li-category"><option value="">All 48 categories</option></select>
+                                    </label>
+                                    <label class="ab-discovery-field">
+                                        <span>Location</span>
+                                        <input id="li-location" placeholder="All Germany">
+                                    </label>
+                                    <label class="ab-discovery-field">
+                                        <span>Posted within</span>
+                                        <select id="li-hours-old">
+                                            <option value="">Any time</option>
+                                            <option value="24">Last 24 hours</option>
+                                            <option value="72">Last 3 days</option>
+                                            <option value="168">Last 7 days</option>
+                                            <option value="720" selected>Last 30 days</option>
+                                        </select>
+                                    </label>
+                                    <label class="ab-discovery-field">
+                                        <span>Per query limit</span>
+                                        <input id="li-limit" type="number" min="1" value="" placeholder="All available (no local limit)">
+                                    </label>
+                                </div>
+                                <div class="ab-discovery-checks">
+                                    <label class="ab-discovery-check">
+                                        <input id="li-fetch-desc" type="checkbox" checked>
+                                        <span>Fetch full descriptions</span>
+                                    </label>
+                                    <label class="ab-discovery-check">
+                                        <input id="li-crawl-emails" type="checkbox" checked>
+                                        <span>Crawl company emails</span>
+                                    </label>
+                                    <label class="ab-discovery-check">
+                                        <input id="li-save-cards" type="checkbox" checked>
+                                        <span>Merge into Ausbildung cards</span>
+                                    </label>
+                                </div>
+                                <div class="ab-discovery-actions">
+                                    <button id="li-start-button" class="ab-discovery-btn ab-discovery-btn--linkedin" type="submit" disabled>Discover on LinkedIn</button>
+                                    <button id="li-cancel" class="ab-discovery-btn ab-discovery-btn--secondary" type="button" disabled>Cancel</button>
+                                    <button id="li-resume" class="ab-discovery-btn ab-discovery-btn--secondary" type="button" disabled>Resume</button>
+                                    <a id="li-download" class="ab-discovery-btn ab-discovery-btn--export" hidden>Download Excel</a>
+                                </div>
+                            </form>
+                            <p id="li-progress" class="ab-discovery-progress" role="status" aria-live="polite"></p>
+                            <div id="li-logs" class="ab-li-logs" hidden></div>
+                        </div>
+                    </details>
+
                     <!-- Statistics Summary Strip -->
-                    <div class="ab-stats-strip">
-                        <div class="ab-stat-card ab-stat-card--blue">
-                            <div class="ab-stat-icon-wrap ab-stat-icon-blue">
-                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                    <div class="ab-stats-strip ab-stats-strip--4">
+                        <div class="ab-stat-card ab-stat-card--emerald">
+                            <div class="ab-stat-icon-wrap ab-stat-icon-emerald">
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                            </div>
+                            <div class="ab-stat-content" style="flex:1;">
+                                <span class="ab-stat-label">Scraped Progress</span>
+                                <strong class="ab-stat-value" id="ab-stat-scraped">0 / 48</strong>
+                                <span id="ab-stat-total-files" hidden>48</span>
+                                <div class="ab-catalog-progress">
+                                    <div class="ab-catalog-progress-fill" id="ab-progress-bar-fill" style="width: 0%;"></div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="ab-stat-card ab-stat-card--amber">
+                            <div class="ab-stat-icon-wrap ab-stat-icon-amber">
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
                             </div>
                             <div class="ab-stat-content">
-                                <span class="ab-stat-label">Datasets</span>
-                                <strong class="ab-stat-value" id="ab-stat-total-files">0</strong>
-                                <span class="ab-stat-sub">Ready for outreach</span>
+                                <span class="ab-stat-label">Not Scraped Yet</span>
+                                <strong class="ab-stat-value" id="ab-stat-not-scraped">48</strong>
+                                <span class="ab-stat-sub">Remaining to scrape</span>
                             </div>
                         </div>
                         <div class="ab-stat-card ab-stat-card--indigo">
@@ -39,19 +160,19 @@
                                 <span class="ab-stat-sub">Aggregated companies</span>
                             </div>
                         </div>
-                        <div class="ab-stat-card ab-stat-card--emerald">
-                            <div class="ab-stat-icon-wrap ab-stat-icon-emerald">
+                        <div class="ab-stat-card ab-stat-card--blue">
+                            <div class="ab-stat-icon-wrap ab-stat-icon-blue">
                                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
                             </div>
                             <div class="ab-stat-content">
                                 <span class="ab-stat-label">Total Size</span>
                                 <strong class="ab-stat-value" id="ab-stat-total-size">0 KB</strong>
-                                <span class="ab-stat-sub">Excel &amp; CSV storage</span>
+                                <span class="ab-stat-sub">Excel storage</span>
                             </div>
                         </div>
                     </div>
 
-                    <!-- Filter Toolbar: Search, Topic Chips, Sort & View Toggle -->
+                    <!-- Filter Toolbar: Search, Status Tabs, Topic Chips, Sort & View Toggle -->
                     <div class="ab-toolbar">
                         <div class="ab-toolbar-left">
                             <div class="ab-search-wrap">
@@ -61,9 +182,14 @@
                                     <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
                                 </svg>
                                 <input type="text" id="ausbildung-search-input"
-                                    placeholder="Search datasets by profession, keyword or filename...">
+                                    placeholder="Search all 48 Ausbildungen by title or category...">
                                 <button type="button" id="ausbildung-search-clear" class="ab-clear-btn"
                                     hidden>&times;</button>
+                            </div>
+                            <div class="ab-status-pills" id="ab-status-pills" role="group" aria-label="Scrape status filter">
+                                <button type="button" class="ab-status-pill is-active" data-status-filter="all">All (48)</button>
+                                <button type="button" class="ab-status-pill" data-status-filter="scraped">Scraped (0)</button>
+                                <button type="button" class="ab-status-pill" data-status-filter="not_scraped">Not Scraped Yet (48)</button>
                             </div>
                             <div class="ab-filter-controls">
                                 <div class="ab-topic-chips" id="ab-topic-chips">
@@ -75,9 +201,10 @@
                             <label class="ab-sort-wrap" title="Sort datasets">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="6" x2="20" y2="6"></line><line x1="4" y1="12" x2="14" y2="12"></line><line x1="4" y1="18" x2="9" y2="18"></line></svg>
                                 <select id="ab-sort-select" class="ab-sort-select" aria-label="Sort datasets">
-                                    <option value="newest">Newest first</option>
+                                    <option value="catalog">Catalog order</option>
+                                    <option value="scraped_first">Scraped first</option>
+                                    <option value="unscraped_first">Not scraped first</option>
                                     <option value="rows">Most leads</option>
-                                    <option value="size">Largest size</option>
                                     <option value="name">Name (A–Z)</option>
                                 </select>
                             </label>
@@ -92,20 +219,15 @@
                         </div>
                     </div>
 
-                    <!-- Batch Actions Bar (Shows when files selected) -->
+                    <!-- Batch Actions Bar (shown only when 2+ files of the same profession are selected) -->
                     <div id="ab-batch-bar" class="ab-batch-bar" hidden>
                         <div class="ab-batch-left">
-                            <label class="ab-checkbox-label">
-                                <input type="checkbox" id="ab-select-all-checkbox">
-                                <span>Select All Visible</span>
-                            </label>
-                            <span class="ab-batch-sep">|</span>
                             <span class="ab-batch-count-text" id="ab-batch-selected-count">0 files selected</span>
                             <span class="ab-batch-sub" id="ab-batch-rows-preview">(~0 leads)</span>
                         </div>
                         <div class="ab-batch-actions">
                             <label class="ab-delete-sources-toggle" title="Delete small files after successful merge">
-                                <input type="checkbox" id="ab-delete-sources-checkbox" checked>
+                                <input type="checkbox" id="ab-delete-sources-checkbox">
                                 <span>Delete source files after merge</span>
                             </label>
                             <button type="button" id="btn-batch-merge" class="ab-btn-merge">

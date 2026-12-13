@@ -24,19 +24,8 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-from services.data_validator import (
-    GENERIC_PORTAL_ROOTS,
-    is_advice_or_generic_page,
-)
-from services.employer_cache import (
-    PORTAL_DOMAINS,
-    SHARED_ATS_DOMAINS,
-    SHORTENER_DOMAINS,
-    extract_registrable_domain,
-    is_portal_domain,
-    is_shortener_domain,
-    normalize_company_identity,
-)
+from services.data_validator import is_advice_or_generic_page
+from services.employer_cache import extract_registrable_domain, is_portal_domain, normalize_company_identity
 
 logger = logging.getLogger(__name__)
 

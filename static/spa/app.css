@@ -3,13 +3,12 @@
    Each section is decoupled into focused stylesheets in static/spa/css/
    ========================================================================== */
 
-@import url("css/base.css");
-@import url("css/search.css");
+@import url("css/base.css?v=27.0");
+@import url("css/search.css?v=29.0");
 @import url("css/cover-letters.css");
-@import url("css/send-emails.css");
+@import url("css/send-emails.css?v=26.0");
 @import url("css/supabase.css");
 @import url("css/money.css");
 @import url("css/autofill.css");
 @import url("css/whatsapp.css");
-@import url("css/conductor.css");
-@import url("css/ausbildungen.css");
+@import url("css/ausbildungen.css?v=26.0");

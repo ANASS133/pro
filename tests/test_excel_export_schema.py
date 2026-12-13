@@ -138,7 +138,8 @@ class ExcelExportSchemaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir, patch.object(
             app_module, "AUTO_EXTRACTION_EXPORT_DIR", Path(tmp_dir)
         ):
-            response = self.client.get("/api/search/download?filter=all")
+            app_module.search_runs["schema-run"] = {"keyword": "Fachinformatiker", "jobs": [export_job()]}
+            response = self.client.get("/api/search/download?filter=all&search_run_id=schema-run")
             self.assert_exact_schema(response)
 
     def test_auto_extraction_export_has_exact_18_column_schema(self):

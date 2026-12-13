@@ -7,7 +7,6 @@ import base64
 import json
 import logging
 import os
-import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple

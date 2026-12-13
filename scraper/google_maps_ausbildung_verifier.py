@@ -95,6 +95,27 @@ def _normalize_email(val: Optional[str]) -> str:
     return str(val).strip().strip(".,;:\"'<>()[]").lower()
 
 
+def _merge_prioritized_emails(*groups) -> List[str]:
+    """Combine and rank business emails (recruitment addresses first) across discovery + verification."""
+    combined: List[str] = []
+    for grp in groups:
+        if isinstance(grp, list):
+            combined.extend(str(e or "") for e in grp)
+        elif isinstance(grp, str) and grp.strip():
+            combined.append(grp.strip())
+    try:
+        from services.gosom_maps_scraper import sanitize_and_prioritize_emails
+
+        return sanitize_and_prioritize_emails(combined)
+    except Exception:
+        seen = []
+        for raw in combined:
+            norm = _normalize_email(raw)
+            if norm and "@" in norm and norm not in seen:
+                seen.append(norm)
+        return seen
+
+
 class GoogleMapsAusbildungVerifier:
     """
     Inspects Google Maps businesses and enforces mandatory official website verification
@@ -121,7 +142,7 @@ class GoogleMapsAusbildungVerifier:
                 "Accept-Language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
             }
         )
-        self.session.verify = False
+        self.session.verify = True
         import urllib3
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -189,7 +210,7 @@ class GoogleMapsAusbildungVerifier:
         return discovered[:self.max_pages]
 
     def check_page_for_ausbildung(
-        self, page_url: str, html: str, profession_keyword: str
+        self, page_url: str, html: str, profession_keyword: str, business=None
     ) -> Optional[Dict]:
         """
         Inspects an HTML page for an actual Ausbildung vacancy matching profession_keyword.
@@ -209,7 +230,7 @@ class GoogleMapsAusbildungVerifier:
             candidate_elements = soup.find_all(["h1", "h2", "h3", "h4", "h5", "a"])
 
         for el in candidate_elements:
-            text = " ".join(el.get_text().split()).strip()
+            text = " ".join(el.get_text(" ", strip=True).split()).strip()
             if not text or len(text) < 4 or len(text) > 200:
                 continue
 
@@ -226,26 +247,34 @@ class GoogleMapsAusbildungVerifier:
                     if parent_a and parent_a.get("href"):
                         link = urljoin(page_url, parent_a.get("href"))
 
-                return {
+                candidate = {
                     "title": text,
                     "vacancy_url": link,
                     "snippet": text,
                 }
+                from services.employer_relationships import matches_hotel_branch
+                if business and not matches_hotel_branch(business, candidate):
+                    continue
+                return candidate
 
         # 2. Broader text block search (e.g. paragraphs containing "Wir bilden aus: Koch/Köchin")
         for p in soup.find_all(["p", "section", "article"]):
-            p_text = " ".join(p.get_text().split()).strip()
+            p_text = " ".join(p.get_text(" ", strip=True).split()).strip()
             if not p_text or len(p_text) < 15:
                 continue
             p_lower = p_text.lower()
             if any(ind in p_lower for ind in AUSBILDUNG_INDICATORS) and is_profession_relevant(p_text[:120], "", profession_keyword):
                 first_line = p_text.split(".")[0][:100].strip()
                 title = first_line if len(first_line) > 10 else f"Ausbildung zum {profession_keyword}"
-                return {
+                candidate = {
                     "title": title,
                     "vacancy_url": page_url,
                     "snippet": p_text[:250],
                 }
+                from services.employer_relationships import matches_hotel_branch
+                if business and not matches_hotel_branch(business, candidate):
+                    continue
+                return candidate
 
         return None
 
@@ -275,19 +304,26 @@ class GoogleMapsAusbildungVerifier:
         name = business.get("name") or business.get("company") or "Unbekannt"
         website = business.get("website") or business.get("url") or ""
         search_kw = profession_keyword.strip()
+        pre_emails = _merge_prioritized_emails(business.get("emails"), business.get("email"))
 
         # Step 1: Check website presence
         if not website or not website.startswith("http"):
-            business["opportunity_type"] = "UNVERIFIED"
+            business["opportunity_type"] = "POTENTIAL_EMPLOYER" if pre_emails else "UNVERIFIED"
             business["is_verified_vacancy"] = False
+            business["is_potential_employer"] = True
             business["verification_status"] = "missing_website"
-            business["status"] = "Unbestätigt: Keine Website vorhanden"
+            business["status"] = (
+                "Potenzieller Ausbildungsbetrieb (E-Mail via Google Maps, keine Website)"
+                if pre_emails
+                else "Unbestätigt: Keine Website vorhanden"
+            )
             business["verification_notes"] = "Keine offizielle Website auf Google Maps hinterlegt"
             business["source"] = "Google Maps"
-            business["email"] = ""
-            business["email_extracted"] = False
-            business["application_method"] = "none"
-            business["bewerbung_art"] = "Keine Website vorhanden"
+            business["email"] = pre_emails[0] if pre_emails else ""
+            business["emails"] = pre_emails
+            business["email_extracted"] = bool(pre_emails)
+            business["application_method"] = "Email" if pre_emails else "none"
+            business["bewerbung_art"] = "E-Mail" if pre_emails else "Keine Website vorhanden"
             business["direct_application_url"] = ""
             business["has_form"] = False
             business["form_link"] = ""
@@ -308,12 +344,23 @@ class GoogleMapsAusbildungVerifier:
                 logger.debug("Selenium fallback failed for %s: %s", website, exc)
 
         if not homepage_html:
-            business["opportunity_type"] = "UNVERIFIED"
+            business["opportunity_type"] = "POTENTIAL_EMPLOYER" if pre_emails else "UNVERIFIED"
             business["is_verified_vacancy"] = False
+            business["is_potential_employer"] = True
             business["verification_status"] = "inaccessible_website"
-            business["status"] = "Unbestätigt: Website nicht erreichbar"
+            business["status"] = (
+                "Potenzieller Ausbildungsbetrieb (E-Mail via Google Maps, Website nicht erreichbar)"
+                if pre_emails
+                else "Unbestätigt: Website nicht erreichbar"
+            )
             business["verification_notes"] = f"Website {website} konnte nicht geöffnet werden (Timeout / Zugriff verweigert)"
             business["source"] = "Google Maps"
+            if pre_emails:
+                business["email"] = pre_emails[0]
+                business["emails"] = pre_emails
+                business["email_extracted"] = True
+                business["application_method"] = "Email"
+                business["bewerbung_art"] = "E-Mail"
             return business
 
         # Step 3: Search careers, jobs, and Ausbildung sections
@@ -327,7 +374,7 @@ class GoogleMapsAusbildungVerifier:
         # Step 4: Verify whether an actual Ausbildung vacancy exists
         matched_vacancy: Optional[Dict] = None
         for page_url, p_html in pages_to_check:
-            res = self.check_page_for_ausbildung(page_url, p_html, search_kw)
+            res = self.check_page_for_ausbildung(page_url, p_html, search_kw, business=business)
             if res:
                 matched_vacancy = res
                 matched_vacancy["found_on_page"] = page_url
@@ -347,6 +394,10 @@ class GoogleMapsAusbildungVerifier:
             business["hauptberuf"] = search_kw
             business["job_type"] = "Ausbildung"
             business["apply_url"] = vacancy_url
+            business["job_listing_url"] = vacancy_url
+            business["vacancy_evidence"] = {"source_url": matched_vacancy["found_on_page"],
+                                            "text": matched_vacancy["snippet"], "matched_company": name,
+                                            "matched_profession": search_kw}
             business["status"] = "Bestätigte Ausbildungsstelle"
             business["verification_notes"] = f"Ausschreibung '{verified_title}' auf Unternehmenswebsite verifiziert"
 
@@ -364,13 +415,14 @@ class GoogleMapsAusbildungVerifier:
                 if cp_html:
                     emails_found.extend(self.extract_emails_from_html(cp_html))
 
-            clean_emails = [e for e in set(emails_found) if e]
+            clean_emails = _merge_prioritized_emails(pre_emails, emails_found)
             if clean_emails:
                 business["email"] = clean_emails[0]
                 business["emails"] = clean_emails
                 business["email_extracted"] = True
             else:
                 business["email"] = ""
+                business["emails"] = []
                 business["email_extracted"] = False
 
             # If no email exists, follow vacancy's application links for Bewerbungsformular
@@ -416,17 +468,19 @@ class GoogleMapsAusbildungVerifier:
             if cp_html:
                 emails_found.extend(self.extract_emails_from_html(cp_html))
 
-        clean_emails = [e for e in set(emails_found) if e]
+        clean_emails = _merge_prioritized_emails(pre_emails, emails_found)
         if clean_emails:
             business["email"] = clean_emails[0]
             business["emails"] = clean_emails
             business["email_extracted"] = True
         else:
             business.setdefault("email", "")
+            business.setdefault("emails", [])
             business["email_extracted"] = False
 
         business["opportunity_type"] = "POTENTIAL_EMPLOYER"
         business["is_verified_vacancy"] = False
+        business["is_potential_employer"] = True
         business["verification_status"] = "no_matching_ausbildung"
         business["status"] = "Potenzieller Ausbildungsbetrieb: Keine passende Ausschreibung (Initiativbewerbung)"
         business["title"] = f"Potenzieller Ausbildungsbetrieb: {name}"
@@ -457,6 +511,7 @@ class GoogleMapsAusbildungVerifier:
         location = str(business.get("location") or business.get("address") or city or "Deutschland").strip()
         phone = str(business.get("phone") or "").strip()
         search_kw = profession_keyword.strip()
+        pre_emails = _merge_prioritized_emails(business.get("emails"), business.get("email"))
 
         title = f"{search_kw} bei {name}" if search_kw else f"Stellenangebot bei {name}"
         business["title"] = title
@@ -476,14 +531,17 @@ class GoogleMapsAusbildungVerifier:
 
         # Step 1: Check website
         if not website or not website.startswith("http"):
-            business["email"] = ""
-            business["email_extracted"] = False
-            business["application_method"] = "none"
-            business["bewerbung_art"] = "Keine Website vorhanden"
+            business["email"] = pre_emails[0] if pre_emails else ""
+            business["emails"] = pre_emails
+            business["email_extracted"] = bool(pre_emails)
+            business["application_method"] = "Email" if pre_emails else "none"
+            business["bewerbung_art"] = "E-Mail" if pre_emails else "Keine Website vorhanden"
             business["is_verified_vacancy"] = False
-            business["opportunity_type"] = "UNVERIFIED"
+            business["opportunity_type"] = "POTENTIAL_EMPLOYER" if pre_emails else "UNVERIFIED"
             business["verification_status"] = "missing_website"
-            business["status"] = "Unternehmen erfasst (Keine Website)"
+            business["status"] = (
+                f"E-Mail via Google Maps: {pre_emails[0]}" if pre_emails else "Unternehmen erfasst (Keine Website)"
+            )
             business["verification_notes"] = "Keine offizielle Website hinterlegt"
             business["direct_application_url"] = ""
             business["has_form"] = False
@@ -494,14 +552,19 @@ class GoogleMapsAusbildungVerifier:
         # Step 2: Open official website homepage
         html = self._fetch_page(website)
         if not html:
-            business["email"] = ""
-            business["email_extracted"] = False
-            business["application_method"] = "none"
-            business["bewerbung_art"] = "Keine Website erreichbar"
+            business["email"] = pre_emails[0] if pre_emails else ""
+            business["emails"] = pre_emails
+            business["email_extracted"] = bool(pre_emails)
+            business["application_method"] = "Email" if pre_emails else "none"
+            business["bewerbung_art"] = "E-Mail" if pre_emails else "Keine Website erreichbar"
             business["is_verified_vacancy"] = False
-            business["opportunity_type"] = "UNVERIFIED"
+            business["opportunity_type"] = "POTENTIAL_EMPLOYER" if pre_emails else "UNVERIFIED"
             business["verification_status"] = "inaccessible_website"
-            business["status"] = "Unternehmen erfasst (Website nicht erreichbar)"
+            business["status"] = (
+                f"E-Mail via Google Maps: {pre_emails[0]}"
+                if pre_emails
+                else "Unternehmen erfasst (Website nicht erreichbar)"
+            )
             business["verification_notes"] = "Website konnte nicht geladen werden"
             business["direct_application_url"] = ""
             business["has_form"] = False
@@ -537,8 +600,8 @@ class GoogleMapsAusbildungVerifier:
             if cp_html:
                 emails_found.extend(self.extract_emails_from_html(cp_html))
 
-        # Step 5: Normalize and deduplicate emails
-        valid_emails = [e for e in set(emails_found) if e and "@" in e]
+        # Step 5: Normalize and deduplicate emails (preserving pre-extracted gosom emails)
+        valid_emails = _merge_prioritized_emails(pre_emails, emails_found)
         if valid_emails:
             business["email"] = valid_emails[0]
             business["emails"] = valid_emails

@@ -9,7 +9,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 import requests
@@ -26,11 +26,7 @@ from .application_form_discovery import (
     ApplicationFormDiscovery,
     normalize_job_opportunity_row,
 )
-from services.worker_network_router import (
-    WorkerNetworkProfile,
-    apply_proxy_to_browser_options,
-    redact_proxy_url,
-)
+from services.worker_network_router import WorkerNetworkProfile, apply_proxy_to_browser_options
 from services.employer_cache import (
     get_employer_cache,
     get_job_cache,
@@ -38,12 +34,7 @@ from services.employer_cache import (
     is_portal_domain,
     is_shortener_domain,
 )
-from services.contamination_detector import (
-    PORTAL_SUPPORT_PHONES,
-    attach_contact_provenance,
-    is_email_compatible_with_employer,
-    is_url_compatible_with_job,
-)
+from services.contamination_detector import PORTAL_SUPPORT_PHONES, attach_contact_provenance, is_email_compatible_with_employer
 
 logger = logging.getLogger(__name__)
 NAME_PATTERN = r"[A-ZÄÖÜ][A-Za-zÄÖÜäöüß'.-]+"
@@ -129,6 +120,8 @@ class WorkingEmailExtractor:
                 "https": self.network_profile.proxy_url,
             })
 
+        self.session.verify = True
+        self.cancel_event: Optional[threading.Event] = None
         self.form_discovery = ApplicationFormDiscovery(session=self.session)
         from .arbeitsagentur_extractor import ArbeitsagenturDetailExtractor
         self.aa_extractor = ArbeitsagenturDetailExtractor(session=self.session)
@@ -165,6 +158,8 @@ class WorkingEmailExtractor:
                 try:
                     self.setup_driver(getattr(self, "headless", True))
                     if self.driver:
+                        from services.extraction_runtime import get_extraction_telemetry
+                        get_extraction_telemetry().inc("browser_instances_created")
                         self.driver.set_page_load_timeout(20)
                         self.driver.set_script_timeout(15)
                 except Exception as drv_err:
@@ -1401,6 +1396,69 @@ class WorkingEmailExtractor:
                 time.sleep(0.1)
             self.accept_cookies()
 
+    def _process_linkedin_listing(
+        self,
+        job: Dict,
+        on_stage_change: Optional[Callable[[str], None]] = None,
+    ) -> Dict:
+        """LinkedIn vacancies are processed without loading linkedin.com.
+
+        LinkedIn rate-limits automated access (HTTP 429) and its job pages put
+        signup/login walls in front of the apply button, so neither an HTTP fetch nor
+        a browser session is used for them. The JobSpy record already carries the
+        description and any address published in it; contacts are completed from the
+        employer's own application page (when the listing links to one) and from the
+        employer website, both over HTTP and cached per employer.
+        """
+        from services.contact_quality import auth_or_signup_reason, is_job_board_url
+
+        if on_stage_change:
+            on_stage_change("HTTP Fast-Path")
+        record = dict(job or {})
+        listing = str(record.get("job_listing_url") or record.get("url") or "").strip()
+        external = ""
+        for key in ("direct_application_url", "job_url_direct", "external_apply_url", "apply_url"):
+            cand = str(record.get(key) or "").strip()
+            if cand.startswith("http") and not is_job_board_url(cand) and not auth_or_signup_reason(cand):
+                external = cand
+                break
+
+        # Cache lookups, plus one HTTP fetch of the employer's own application page.
+        probe = dict(record, url=external, apply_url=external)
+        result = None
+        try:
+            result = self.extract_via_fast_http(probe)
+        except Exception as exc:
+            logger.debug("LinkedIn employer page fetch failed for %s: %s", record.get("company"), exc)
+        if result is not None:
+            result["job_listing_url"] = listing or result.get("job_listing_url", "")
+            result["url"] = listing or result.get("url", "")
+        else:
+            result = normalize_job_opportunity_row(record)
+
+        if not self._normalize_email(result.get("email")):
+            if on_stage_change:
+                on_stage_change("Employer Website")
+            result = self._enrich_missing_email_from_employer(result) or result
+
+        result.setdefault("extraction_method", "fast_http")
+        if result.get("extraction_method") == "selenium":
+            result["extraction_method"] = "fast_http"
+        logs = list(result.get("extraction_logs") or [])
+        logs.append("LinkedIn listing processed without loading linkedin.com (HTTP-only employer enrichment)")
+        result["extraction_logs"] = logs
+
+        norm_email = self._normalize_email(result.get("email"))
+        with self._stats_lock:
+            self.stats["processed"] += 1
+            self.stats["fast_path_hits"] += 1
+            if norm_email and "@" in norm_email and norm_email not in self.known_emails:
+                self.stats["emails_found"] += 1
+                self.known_emails.add(norm_email)
+        if on_stage_change and norm_email:
+            on_stage_change("Email Extraction")
+        return result
+
     def _enrich_missing_email_from_employer(self, record: Optional[Dict]) -> Optional[Dict]:
         """Enrich a job record missing an email via cached employer website + Impressum discovery."""
         if not record or not isinstance(record, dict):
@@ -1415,6 +1473,15 @@ class WorkingEmailExtractor:
             return record
 
         try:
+            emp_res = self.aa_extractor.discover_employer_email(
+                company=company,
+                location=str(record.get("city") or record.get("location") or ""),
+                existing_website=str(record.get("employer_website") or record.get("website") or ""),
+                direct_url=str(record.get("direct_application_url") or record.get("form_link") or ""),
+                job_title=str(record.get("title") or record.get("hauptberuf") or ""),
+                cancel_event=getattr(self, "cancel_event", None),
+            )
+        except TypeError:
             emp_res = self.aa_extractor.discover_employer_email(
                 company=company,
                 location=str(record.get("city") or record.get("location") or ""),
@@ -1446,19 +1513,36 @@ class WorkingEmailExtractor:
             updated["employer_website"] = emp_res["employer_website"]
         if emp_res.get("phone") and not updated.get("phone"):
             updated["phone"] = emp_res["phone"]
+        contact_from_site = False
         if emp_res.get("contact_person") and not updated.get("contact_person"):
             updated["contact_person"] = emp_res["contact_person"]
-            updated["arbeitsgeber"] = emp_res["contact_person"]
+            contact_from_site = True
 
         has_form_or_link = bool(updated.get("has_form") or updated.get("direct_application_url") or updated.get("form_link"))
         updated["application_method"] = "both" if has_form_or_link else "email"
 
+        # Record the exact page the address was read from (Impressum or homepage),
+        # not just the site root, so ownership can be audited per contact.
+        section = str(emp_res.get("email_source_section") or "employer_website_enrichment")
+        updated["email_source_url"] = str(emp_res.get("email_source_url") or emp_res.get("employer_website") or "")
+        updated["email_source_section"] = section
+
+        from services.contact_quality import assess_email, website_identity
+        emp_site_check = str(updated.get("employer_website") or updated.get("website") or "")
+        site_ok_check, _ = website_identity(emp_site_check, company, updated) if emp_site_check else (False, "")
+        email_check = assess_email(updated, emp_site_check, site_ok_check)
+        if email_check.get("status") == "rejected":
+            return record
+        has_ownership_evidence = email_check.get("status") in ("verified_recruitment", "discovered") and bool(email_check.get("email"))
+        updated["email_verified"] = bool(has_ownership_evidence)
+
         attach_contact_provenance(
             updated,
-            source_url=str(emp_res.get("employer_website") or updated.get("job_listing_url") or ""),
-            section="employer_website_enrichment",
+            source_url=str(emp_res.get("email_source_url") or emp_res.get("employer_website") or updated.get("job_listing_url") or ""),
+            section=section,
             extraction_method=str(updated.get("extraction_method") or "fast_http"),
-            verified=True,
+            verified=bool(has_ownership_evidence),
+            contact_person_source=(section if contact_from_site else str(updated.get("contact_person_source") or "")),
         )
         normalized = normalize_job_opportunity_row(updated)
         listing_u = str(normalized.get("job_listing_url") or normalized.get("url") or "").strip()
@@ -1591,16 +1675,27 @@ class WorkingEmailExtractor:
                         on_stage_change=on_stage_change,
                         manual_captcha_handler=self._request_manual_captcha_review,
                         driver_provider=self.ensure_driver,
+                        cancel_event=getattr(self, "cancel_event", None),
                     )
                 except TypeError as aa_type_err:
-                    if "driver_provider" in str(aa_type_err):
-                        enriched = self.aa_extractor.extract_vacancy(
-                            job,
-                            driver=getattr(self, "driver", None) or (self.ensure_driver() if getattr(self, "lazy_driver", False) else None),
-                            captcha_solver=self.captcha_solver,
-                            on_stage_change=on_stage_change,
-                            manual_captcha_handler=self._request_manual_captcha_review,
-                        )
+                    if "cancel_event" in str(aa_type_err) or "driver_provider" in str(aa_type_err):
+                        try:
+                            enriched = self.aa_extractor.extract_vacancy(
+                                job,
+                                driver=getattr(self, "driver", None),
+                                captcha_solver=self.captcha_solver,
+                                on_stage_change=on_stage_change,
+                                manual_captcha_handler=self._request_manual_captcha_review,
+                                driver_provider=self.ensure_driver,
+                            )
+                        except TypeError:
+                            enriched = self.aa_extractor.extract_vacancy(
+                                job,
+                                driver=getattr(self, "driver", None) or (self.ensure_driver() if getattr(self, "lazy_driver", False) else None),
+                                captcha_solver=self.captcha_solver,
+                                on_stage_change=on_stage_change,
+                                manual_captcha_handler=self._request_manual_captcha_review,
+                            )
                     else:
                         raise
                 if job_cache is not None and (enriched.get("email") or enriched.get("has_form") or enriched.get("direct_application_url")):
@@ -1649,21 +1744,23 @@ class WorkingEmailExtractor:
                     self.stats["fast_path_hits"] += 1
                 return fast_res
 
-            # 2. Interactive Selenium fallback for Ausbildung.de
+            # 2. Interactive Selenium fallback for Ausbildung.de (bounded by BrowserPoolLimiter)
             try:
+                from services.extraction_runtime import get_browser_pool_limiter
                 with self._stats_lock:
                     self.stats["selenium_fallbacks"] += 1
                 if on_stage_change:
                     on_stage_change("Selenium Fallback")
-                self.recycle_driver_if_needed()
-                with self.selenium_lock:
-                    enriched = self.ausbildung_extractor.extract_vacancy(
-                        job,
-                        driver=getattr(self, "driver", None),
-                        session=self.session,
-                        on_stage_change=on_stage_change,
-                        worker_id=self.worker_id,
-                    )
+                with get_browser_pool_limiter().acquire(timeout=25.0, cancel_event=getattr(self, "cancel_event", None)):
+                    self.recycle_driver_if_needed()
+                    with self.selenium_lock:
+                        enriched = self.ausbildung_extractor.extract_vacancy(
+                            job,
+                            driver=getattr(self, "driver", None),
+                            session=self.session,
+                            on_stage_change=on_stage_change,
+                            worker_id=self.worker_id,
+                        )
                 enriched = self._enrich_missing_email_from_employer(enriched)
                 with self._stats_lock:
                     self.stats["processed"] += 1
@@ -1713,21 +1810,23 @@ class WorkingEmailExtractor:
                     self.stats["fast_path_hits"] += 1
                 return fast_res
 
-            # Selenium fallback for Azubiyo
+            # Selenium fallback for Azubiyo (bounded by BrowserPoolLimiter)
             try:
+                from services.extraction_runtime import get_browser_pool_limiter
                 with self._stats_lock:
                     self.stats["selenium_fallbacks"] += 1
                 if on_stage_change:
                     on_stage_change("Selenium Fallback")
-                self.recycle_driver_if_needed()
-                with self.selenium_lock:
-                    enriched = self.azubiyo_extractor.extract_vacancy(
-                        job,
-                        driver=getattr(self, "driver", None),
-                        session=self.session,
-                        on_stage_change=on_stage_change,
-                        worker_id=self.worker_id,
-                    )
+                with get_browser_pool_limiter().acquire(timeout=25.0, cancel_event=getattr(self, "cancel_event", None)):
+                    self.recycle_driver_if_needed()
+                    with self.selenium_lock:
+                        enriched = self.azubiyo_extractor.extract_vacancy(
+                            job,
+                            driver=getattr(self, "driver", None),
+                            session=self.session,
+                            on_stage_change=on_stage_change,
+                            worker_id=self.worker_id,
+                        )
                 enriched = self._enrich_missing_email_from_employer(enriched)
                 with self._stats_lock:
                     self.stats["processed"] += 1
@@ -1742,6 +1841,12 @@ class WorkingEmailExtractor:
                 return enriched
             except Exception as azu_err:
                 logger.error("[Azubiyo] Error in extraction: %s", azu_err)
+
+        # ----------------------------------------------------------------------
+        # 3c. LinkedIn listings: HTTP-only, never fetch linkedin.com pages
+        # ----------------------------------------------------------------------
+        if "linkedin" in src_lower or "linkedin.com" in url_lower:
+            return self._process_linkedin_listing(job, on_stage_change=on_stage_change)
 
         # ----------------------------------------------------------------------
         # 4. Generic Job Portals (Azubiyo, AUBI-plus, IHK)
@@ -1767,29 +1872,31 @@ class WorkingEmailExtractor:
             return fast_res
 
         try:
+            from services.extraction_runtime import get_browser_pool_limiter
             with self._stats_lock:
                 self.stats["selenium_fallbacks"] += 1
             if on_stage_change:
                 on_stage_change("Selenium Fallback")
-            self.recycle_driver_if_needed()
-            with self.selenium_lock:
-                self.open_job(job, delay_seconds=delay_seconds)
-                self.accept_cookies()
+            with get_browser_pool_limiter().acquire(timeout=25.0, cancel_event=getattr(self, "cancel_event", None)):
+                self.recycle_driver_if_needed()
+                with self.selenium_lock:
+                    self.open_job(job, delay_seconds=delay_seconds)
+                    self.accept_cookies()
 
-                captcha_blocked = False
-                if self.is_blocked_page() or self.check_for_captcha():
-                    with self._stats_lock:
-                        self.stats["captchas_encountered"] += 1
-                    if self.handle_captcha(job_url=job.get("url", "")):
-                        time.sleep(1)
-                        self.accept_cookies()
-                    else:
-                        captcha_blocked = True
+                    captcha_blocked = False
+                    if self.is_blocked_page() or self.check_for_captcha():
+                        with self._stats_lock:
+                            self.stats["captchas_encountered"] += 1
+                        if self.handle_captcha(job_url=job.get("url", "")):
+                            time.sleep(1)
+                            self.accept_cookies()
+                        else:
+                            captcha_blocked = True
 
-                if on_stage_change:
-                    on_stage_change("Email Extraction")
-                email, phone, arbeitsgeber = self.extract_contact_info()
-                apply_url = self.extract_application_link(fallback_url=job.get("url", ""))
+                    if on_stage_change:
+                        on_stage_change("Email Extraction")
+                    email, phone, arbeitsgeber = self.extract_contact_info()
+                    apply_url = self.extract_application_link(fallback_url=job.get("url", ""))
 
             from services.data_validator import validate_job_listing_url, is_advice_or_generic_page
             orig_ad_url = job.get("url") or job.get("job_listing_url") or ""

@@ -1,0 +1,14 @@
+.backend-connection-warning[hidden] { display: none; }
+.backend-connection-warning {
+    position: fixed; top: .8rem; left: 50%; transform: translateX(-50%); z-index: 10000;
+    width: min(640px, calc(100% - 1.5rem)); box-sizing: border-box;
+    padding: .8rem 1rem; border: 1px solid #f87171; border-radius: .65rem;
+    background: #450a0a; color: #fee2e2; box-shadow: 0 6px 28px #0005;
+    font: .85rem/1.5 system-ui, sans-serif;
+}
+.backend-connection-warning strong, .backend-connection-warning span { display: block; }
+.backend-connection-warning[data-severity="stream"] { border-color: #fbbf24; background: #451a03; color: #fef3c7; }
+body[data-backend-progress="unconfirmed"] [data-portal-card][data-state="running"] [data-portal-state] { font-size: 0; animation: none; }
+body[data-backend-progress="unconfirmed"] [data-portal-card][data-state="running"] [data-portal-state]::after { content: "Status unconfirmed"; font-size: .7rem; }
+body[data-backend-status="offline"] .is-searching,
+body[data-backend-status="offline"] .stage-pill.active { animation: none !important; }

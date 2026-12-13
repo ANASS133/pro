@@ -469,50 +469,6 @@ class WhatsAppService:
             raise last_error
         raise WhatsAppAPIError("Failed sending WhatsApp message after retries.")
 
-    def send_template_message(
-        self,
-        to_wa_id: str,
-        template_name: str,
-        language_code: str = "de",
-        components: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Sends an approved WhatsApp Business template message (required outside the 24h window).
-        """
-        clean_to = str(to_wa_id or "").strip().replace("+", "").replace(" ", "").replace("-", "")
-        if not self.phone_number_id or not self.access_token:
-            simulated_id = f"sim_template_{hashlib.md5(f'{clean_to}{template_name}{time.time()}'.encode()).hexdigest()[:16]}"
-            logger.info("Simulated WhatsApp template send to %s: '%s'", clean_to, template_name)
-            return {"success": True, "provider_message_id": simulated_id, "simulated": True}
-
-        endpoint = f"{self.graph_base_url}/{self.phone_number_id}/messages"
-        headers = {
-            "Authorization": f"Bearer {self.access_token}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": clean_to,
-            "type": "template",
-            "template": {
-                "name": template_name,
-                "language": {"code": language_code},
-                "components": components or [],
-            },
-        }
-
-        try:
-            res = self.session.post(endpoint, headers=headers, json=payload, timeout=15)
-            if res.status_code in (200, 201):
-                data = res.json()
-                provider_id = (data.get("messages") or [{}])[0].get("id")
-                return {"success": True, "provider_message_id": provider_id}
-            err = res.json().get("error", {})
-            raise WhatsAppAPIError(f"Template send error: {err.get('message', res.text)}", res.status_code, err)
-        except requests.RequestException as exc:
-            raise WhatsAppAPIError(f"Network error sending template: {exc}")
-
     def send_human_reply(
         self,
         conversation_id: str,

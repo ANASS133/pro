@@ -242,6 +242,11 @@ try:
     _interrupted_count = job_store.reset_stale_jobs()
     if _interrupted_count > 0:
         logger.info("Reset %s stale running jobs on startup.", _interrupted_count)
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        from services.bundesapi_discovery import bundesapi_discovery as _ba_disc
+        _ba_recovered = _ba_disc.recover_orphaned_jobs()
+        if _ba_recovered > 0:
+            logger.info("Recovered %s orphaned BundesAPI jobs on startup.", _ba_recovered)
 except Exception as _exc:
     logger.warning("Could not reset stale jobs: %s", _exc)
 

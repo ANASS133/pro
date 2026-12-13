@@ -382,4 +382,188 @@ def test_linkedin_persistent_429_reports_rate_limited():
 
     assert res["accepted"] == 10
     assert res["stop_reason"] == "rate_limited"
+    assert res["suspended"] is True
+    assert res["partial_coverage"] is True
     assert "429" in res["coverage_note"]
+
+
+def test_lightweight_discovery_default_and_optional_description():
+    sample_df = _linkedin_page_df(500, 2)
+    with patch("jobspy.scrape_jobs", return_value=sample_df) as mock_scrape:
+        light_scraper = LinkedInJobSpyScraper(request_delay_seconds=1.0)
+        assert light_scraper.fetch_description is False
+        assert light_scraper.crawl_emails is False
+        light_scraper.fetch_jobs("Koch", location="Berlin", max_jobs=2)
+        assert mock_scrape.call_args_list[0].kwargs["fetch_description"] is False
+
+        detail_scraper = LinkedInJobSpyScraper(fetch_description=True, request_delay_seconds=1.0)
+        detail_scraper.fetch_jobs("Koch", location="Berlin", max_jobs=2)
+        assert mock_scrape.call_args_list[-1].kwargs["fetch_description"] is True
+
+
+def test_dedup_by_linkedin_job_id_preserves_same_employer_vacancies():
+    df = pd.DataFrame([
+        {
+            "id": "11122233",
+            "job_url": "https://www.linkedin.com/jobs/view/11122233?trk=public_jobs",
+            "title": "Ausbildung Koch (m/w/d)",
+            "company": "Alpenhof GmbH",
+            "arbeitsgeber": "Alpenhof Gastronomie GmbH",
+            "location": "München, Germany",
+            "description": "Ausbildungsbeginn ab 01.09.2026",
+        },
+        {
+            "id": "li-11122233",
+            "job_url": "https://de.linkedin.com/jobs/view/ausbildung-koch-11122233",
+            "title": "Ausbildung Koch (m/w/d)",
+            "company": "Alpenhof GmbH",
+            "location": "München, Germany",
+            "description": "",
+        },
+        {
+            "id": "44455566",
+            "job_url": "https://www.linkedin.com/jobs/view/44455566",
+            "title": "Ausbildung Hotelfachmann (m/w/d)",
+            "company": "Alpenhof GmbH",
+            "location": "München, Germany",
+            "description": "Start September 2026",
+        },
+    ])
+    with patch("jobspy.scrape_jobs", return_value=df):
+        scraper = LinkedInJobSpyScraper(request_delay_seconds=1.0)
+        res = scraper.scrape_query_paginated(search_term="Alpenhof")
+
+    assert res["discovered"] == 3
+    assert res["validated"] == 3
+    assert res["duplicates"] == 1
+    assert res["accepted"] == 2
+    titles = [r["title"] for r in res["records"]]
+    assert titles == ["Ausbildung Koch (m/w/d)", "Ausbildung Hotelfachmann (m/w/d)"]
+    assert res["records"][0]["company"] == "Alpenhof GmbH"
+    assert res["records"][0]["arbeitsgeber"] == "Alpenhof Gastronomie GmbH"
+    assert res["records"][0]["start_date"] == "2026-09-01"
+    assert res["records"][1]["start_date"] == "2026-09"
+
+
+def test_sqlite_cache_reuse_and_missing_description_metrics(tmp_path):
+    cache_db = tmp_path / "li_cache.sqlite3"
+    full_df = pd.DataFrame([
+        {
+            "id": "li-888001",
+            "job_url": "https://www.linkedin.com/jobs/view/888001",
+            "title": "Ausbildung Mechatroniker (m/w/d)",
+            "company": "Werk AG",
+            "location": "Stuttgart, Germany",
+            "description": "Ausbildung ab 01.08.2026. Bewerbung an jobs@werk-ag.de",
+        },
+        {
+            "id": "li-888002",
+            "job_url": "https://www.linkedin.com/jobs/view/888002",
+            "title": "Ausbildung Elektroniker (m/w/d)",
+            "company": "Werk AG",
+            "location": "Stuttgart, Germany",
+            "description": "",
+        },
+    ])
+    light_df = pd.DataFrame([
+        {
+            "id": "li-888001",
+            "job_url": "https://www.linkedin.com/jobs/view/888001",
+            "title": "Ausbildung Mechatroniker (m/w/d)",
+            "company": "Werk AG",
+            "location": "Stuttgart, Germany",
+            "description": "",
+        }
+    ])
+
+    with patch("jobspy.scrape_jobs", return_value=full_df):
+        s1 = LinkedInJobSpyScraper(cache_db_path=cache_db, use_persistent_cache=True, request_delay_seconds=1.0)
+        res1 = s1.scrape_query_paginated(search_term="Mechatroniker")
+    assert res1["missing_descriptions"] == 1
+    assert res1["cache_hits"] == 0
+
+    with patch("jobspy.scrape_jobs", return_value=light_df):
+        s2 = LinkedInJobSpyScraper(cache_db_path=cache_db, use_persistent_cache=True, request_delay_seconds=1.0)
+        res2 = s2.scrape_query_paginated(search_term="Mechatroniker")
+    assert res2["cache_hits"] == 1
+    assert res2["missing_descriptions"] == 0
+    assert "01.08.2026" in res2["records"][0]["description"]
+    assert res2["records"][0]["start_date"] == "2026-08-01"
+    assert res2["records"][0]["email"] == "jobs@werk-ag.de"
+
+
+def test_retry_after_header_and_persistent_429_checkpoint_resume(tmp_path):
+    throttle_df = _linkedin_page_df(1, 10, error="response status code 429 (Retry-After: 0.02)")
+    throttle_df.attrs["headers"] = {"Retry-After": "0.02"}
+    empty_blocked = _linkedin_page_df(0, 0, error="response status code 429 (blocked)")
+
+    db_file = tmp_path / "li_resume.sqlite3"
+    test_mgr = LinkedInJobSpyManager(db_path=db_file)
+    with patch("jobspy.scrape_jobs", side_effect=[throttle_df, empty_blocked, empty_blocked]), patch(
+        "services.linkedin_jobspy_scraper.RATE_LIMIT_BACKOFF_S", (0.01,)
+    ):
+        job = test_mgr.create_job({
+            "category_ids": ["ausbildung_als_baecker"],
+            "location": "Berlin",
+            "save_to_ausbildung_cards": False,
+        })
+        for _ in range(30):
+            cur = test_mgr.get_job(job["id"])
+            if cur["status"] != "running":
+                break
+            time.sleep(0.05)
+
+    assert cur["status"] == "rate_limited"
+    assert cur["suspended"] is True
+    assert cur["partial_coverage"] is True
+    assert cur["result_count"] == 10
+    assert cur["query_offset"] == 10
+    assert cur["retry_after_waits"] >= 1
+
+    # Resume from checkpoint and finish remaining rows
+    with patch("jobspy.scrape_jobs", return_value=_linkedin_page_df(11, 3)):
+        resumed = test_mgr.resume_job(job["id"])
+        assert resumed["status"] in {"running", "completed"}
+        for _ in range(30):
+            cur2 = test_mgr.get_job(job["id"])
+            if cur2["status"] != "running":
+                break
+            time.sleep(0.05)
+
+    assert cur2["status"] == "completed"
+    assert cur2["suspended"] is False
+    assert cur2["result_count"] == 13
+
+
+def test_user_job_urls_and_alert_import_route(tmp_path):
+    db_file = tmp_path / "li_import.sqlite3"
+    test_mgr = LinkedInJobSpyManager(db_path=db_file)
+    alert_text = (
+        "Ausbildung Fachinformatiker (m/w/d) ab September 2026\n"
+        "CodeWerk GmbH\n"
+        "Hamburg, Deutschland\n"
+        "https://www.linkedin.com/jobs/view/77788899?trk=email_job_alert\n"
+    )
+    with patch("routes.linkedin_jobs.linkedin_jobspy_manager", test_mgr):
+        app.config["TESTING"] = True
+        client = app.test_client()
+        resp = client.post(
+            "/api/linkedin/import",
+            json={
+                "job_urls": [
+                    "https://de.linkedin.com/jobs/view/ausbildung-koch-66655544",
+                    "https://www.linkedin.com/jobs/view/77788899",
+                ],
+                "alert_text": alert_text,
+                "crawl_emails": False,
+            },
+        )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["success"] is True
+    assert data["imported"] == 2
+    by_id = {r["linkedin_job_id"]: r for r in data["results"]}
+    assert by_id["77788899"]["company"] == "CodeWerk GmbH"
+    assert by_id["77788899"]["start_date"] == "2026-09"
+    assert by_id["77788899"]["extraction_status"] == "discovered"
+    assert "66655544" in by_id

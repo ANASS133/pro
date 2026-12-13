@@ -778,7 +778,7 @@ def _save_auto_extraction_export_records(
     primary_path = file_path
     if catalog_entry:
         ausbildung_rows, employment_rows = _split_rows_by_vacancy_type(confirmed_rows)
-        if ausbildung_rows or not employment_rows:
+        if ausbildung_rows or (not employment_rows and (file_path.exists() or unconfirmed_rows)):
             targets.append((file_path, ausbildung_rows, "Ausbildungsplätze", True))
         if employment_rows:
             emp_path = export_dir / _employment_export_filename(keyword, catalog_entry)
@@ -859,9 +859,14 @@ def _save_auto_extraction_export_records(
                     existing_rows, _ = _split_rows_by_vacancy_type(
                         [normalize_job_opportunity_row(r) for r in existing_rows]
                     )
-                rows_to_write = _merge_records_by_email(existing_rows, rows_to_write)
+                if not rows_to_write and existing_rows:
+                    rows_to_write = list(existing_rows)
+                else:
+                    rows_to_write = _merge_records_by_email(existing_rows, rows_to_write)
             except Exception as merge_err:
                 logger.warning("Could not merge existing canonical export %s: %s", target_path.name, merge_err)
+        if catalog_entry and not rows_to_write and not (with_unconfirmed and unconfirmed_frame is not None) and not target_path.exists():
+            continue
         df_confirmed = _build_excel_export_dataframe(rows_to_write)
         extra = []
         if with_unconfirmed and unconfirmed_frame is not None:

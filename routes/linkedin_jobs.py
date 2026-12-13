@@ -119,9 +119,11 @@ def api_linkedin_job_results(job_id: str):
         fieldnames = [
             "title",
             "company",
+            "arbeitsgeber",
             "location",
             "city",
             "published_date",
+            "start_date",
             "email",
             "email_type",
             "phone",
@@ -153,4 +155,41 @@ def api_linkedin_job_results(job_id: str):
         success=True,
         total=len(results),
         results=results[offset : offset + limit],
+    )
+
+
+@linkedin_bp.post("/import")
+def api_linkedin_import_urls():
+    """Import user-provided LinkedIn job URLs and/or job-alert text."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(success=False, message="Expected a JSON object"), 400
+    job_urls = body.get("job_urls")
+    alert_text = str(body.get("alert_text") or body.get("job_alert_text") or "").strip()
+    if not job_urls and not alert_text:
+        return jsonify(success=False, message="Provide job_urls or alert_text"), 400
+
+    mode = str(body.get("mode") or "ausbildung").strip().lower()
+    if mode not in {"ausbildung", "arbeit"}:
+        mode = "ausbildung"
+    location = str(body.get("location") or "Deutschland").strip() or "Deutschland"
+    crawl_emails = bool(body.get("crawl_emails", False))
+
+    scraper = LinkedInJobSpyScraper(
+        crawl_emails=crawl_emails,
+        cache_db_path=linkedin_jobspy_manager.db_path,
+        use_persistent_cache=True,
+    )
+    records = scraper.import_job_urls(
+        job_urls=job_urls,
+        alert_text=alert_text,
+        mode=mode,
+        fallback_location=location,
+        crawl_emails=crawl_emails,
+    )
+    return jsonify(
+        success=True,
+        imported=len(records),
+        missing_descriptions=sum(1 for r in records if not str(r.get("description") or "").strip()),
+        results=records,
     )

@@ -22,16 +22,18 @@ import inspect
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
 import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from services.ausbildung_catalog import AUSBILDUNG_CATALOG, match_catalog_entry
 
@@ -69,6 +71,10 @@ DEFAULT_REQUEST_DELAY_S = 2.5
 # Each wait stays below the search tracker's 120 s inactivity timeout.
 RATE_LIMIT_BACKOFF_S: Tuple[float, ...] = (20.0, 45.0, 60.0)
 RATE_LIMIT_TOKENS = ("429", "too many requests", "rate limit", "blocked")
+MAX_RETRY_AFTER_S = 90.0
+SUSPEND_COOLDOWN_S = 300.0
+VACANCY_CACHE_TTL_S = 7 * 86400
+DOMAIN_CACHE_TTL_S = 14 * 86400
 
 
 # Ranking used to report the worst outcome across several queries.
@@ -86,6 +92,40 @@ STOP_REASON_SEVERITY: Dict[str, int] = {
 def _is_rate_limit_error(message: Any) -> bool:
     text = str(message or "").lower()
     return any(tok in text for tok in RATE_LIMIT_TOKENS)
+
+
+def parse_retry_after_seconds(value: Any) -> Optional[float]:
+    """Parse HTTP Retry-After header/dict/error text into a bounded delay in seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        secs = float(value)
+        return max(0.0, min(MAX_RETRY_AFTER_S, secs)) if secs > 0 else None
+    if isinstance(value, dict):
+        for key, val in value.items():
+            if str(key).lower() == "retry-after":
+                parsed = parse_retry_after_seconds(val)
+                if parsed is not None:
+                    return parsed
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        secs = float(text)
+        return max(0.0, min(MAX_RETRY_AFTER_S, secs)) if secs > 0 else None
+    m = re.search(r"retry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)", text, re.IGNORECASE)
+    if m:
+        secs = float(m.group(1))
+        return max(0.0, min(MAX_RETRY_AFTER_S, secs)) if secs > 0 else None
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, min(MAX_RETRY_AFTER_S, delta)) if delta > 0 else None
+    except Exception:
+        return None
 
 EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 URL_REGEX = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
@@ -464,6 +504,288 @@ def _extract_city(location: str, fallback: str = "") -> str:
     return head
 
 
+_MONTH_MAP: Dict[str, str] = {
+    "januar": "01", "january": "01", "jan": "01",
+    "februar": "02", "february": "02", "feb": "02",
+    "märz": "03", "maerz": "03", "march": "03", "mrz": "03", "mar": "03",
+    "april": "04", "apr": "04",
+    "mai": "05", "may": "05",
+    "juni": "06", "june": "06", "jun": "06",
+    "juli": "07", "july": "07", "jul": "07",
+    "august": "08", "aug": "08",
+    "september": "09", "sep": "09", "sept": "09",
+    "oktober": "10", "october": "10", "okt": "10", "oct": "10",
+    "november": "11", "nov": "11",
+    "dezember": "12", "december": "12", "dez": "12", "dec": "12",
+}
+
+
+def extract_linkedin_job_id(job_url: str = "", raw_id: str = "") -> str:
+    """Extract canonical numeric LinkedIn job ID from URL or raw ID."""
+    url_text = _clean_scalar(job_url)
+    if url_text:
+        m = re.search(r"/jobs/view/(?:[^/?#]*-)?(\d{5,})", url_text)
+        if m:
+            return m.group(1)
+        try:
+            qs = parse_qs(urlparse(url_text).query)
+            for key in ("currentJobId", "jobId"):
+                vals = qs.get(key) or []
+                for v in vals:
+                    if re.fullmatch(r"\d{5,}", str(v).strip()):
+                        return str(v).strip()
+        except Exception:
+            pass
+    id_text = _clean_scalar(raw_id)
+    if id_text:
+        m_id = re.fullmatch(r"(?:li-|in-)?(\d{5,})", id_text, re.IGNORECASE)
+        if m_id:
+            return m_id.group(1)
+    return ""
+
+
+def extract_apprenticeship_start_date(title: str = "", description: str = "") -> str:
+    """Extract explicit apprenticeship start date from title/description without guessing."""
+    for text in (_clean_scalar(title), _clean_scalar(description)):
+        if not text:
+            continue
+        # 1. Explicit DD.MM.YYYY near start/beginn keywords
+        m_dmy = re.search(
+            r"(?:ab|zum|start|beginn|ausbildungsbeginn|ausbildungsstart|eintrittsdatum|starting|from)\s*[:\-]?\s*(\d{1,2})\.(\d{1,2})\.(20\d{2})\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m_dmy:
+            day, month, year = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+            if 1 <= day <= 31 and 1 <= month <= 12:
+                return f"{year:04d}-{month:02d}-{day:02d}"
+
+        # 2. Explicit MM.YYYY / MM/YYYY near start keywords
+        m_my = re.search(
+            r"(?:ab|zum|start|beginn|ausbildungsbeginn|ausbildungsstart|eintrittsdatum)\s*[:\-]?\s*(\d{1,2})[./](20\d{2})\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m_my:
+            month, year = int(m_my.group(1)), int(m_my.group(2))
+            if 1 <= month <= 12:
+                return f"{year:04d}-{month:02d}"
+
+        # 3. Explicit month name + year (e.g. "ab August 2026", "Ausbildungsbeginn September 2026")
+        month_names = "|".join(_MONTH_MAP.keys())
+        m_named = re.search(
+            rf"(?:ab|zum|start|beginn|ausbildungsbeginn|ausbildungsstart|starting|in)?\s*[:\-]?\s*\b({month_names})\s+(20\d{{2}})\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m_named:
+            mm = _MONTH_MAP.get(m_named.group(1).lower())
+            if mm:
+                return f"{m_named.group(2)}-{mm}"
+
+        # 4. Explicit Ausbildungsstart / Ausbildungsbeginn / Ausbildung YYYY
+        m_yr = re.search(
+            r"(?:ausbildungsbeginn|ausbildungsstart|lehrbeginn|start|beginn)\s*[:\-]?\s*(20\d{2})\b",
+            text,
+            re.IGNORECASE,
+        )
+        if m_yr:
+            return m_yr.group(1)
+
+        # 5. Explicit "ab sofort"
+        if re.search(r"\bab\s+sofort\b", text, re.IGNORECASE):
+            return "ab sofort"
+    return ""
+
+
+def parse_linkedin_job_import(
+    job_urls: Optional[Any] = None,
+    alert_text: str = "",
+    *,
+    mode: str = "ausbildung",
+    fallback_location: str = "Deutschland",
+) -> List[Dict[str, Any]]:
+    """
+    Parse user-provided LinkedIn job URLs and/or pasted LinkedIn job-alert text
+    into deduplicated normalized vacancy records eligible for Auto-Extract Contacts.
+    """
+    raw_urls: List[str] = []
+    if isinstance(job_urls, str):
+        raw_urls.extend([u.strip() for u in re.split(r"[\s,;]+", job_urls) if u.strip()])
+    elif isinstance(job_urls, (list, tuple, set)):
+        for item in job_urls:
+            s = str(item or "").strip()
+            if s:
+                raw_urls.append(s)
+
+    alert_str = str(alert_text or "")
+    entries_by_id: Dict[str, Dict[str, Any]] = {}
+
+    def _register(url: str, title_hint: str = "", company_hint: str = "", location_hint: str = "", desc_hint: str = "") -> None:
+        parsed = urlparse(url)
+        host = (parsed.netloc or "").lower()
+        if "linkedin.com" not in host:
+            return
+        job_id = extract_linkedin_job_id(url)
+        if not job_id:
+            return
+        canonical_url = f"https://www.linkedin.com/jobs/view/{job_id}"
+        existing = entries_by_id.get(job_id)
+        if existing:
+            if title_hint and existing["title"].startswith("LinkedIn Stelle"):
+                existing["title"] = title_hint
+            if company_hint and existing["company"] == "Unbekannter Arbeitgeber":
+                existing["company"] = company_hint
+            if location_hint and existing["location"] == fallback_location:
+                existing["location"] = location_hint
+            if desc_hint and not existing["description"]:
+                existing["description"] = desc_hint
+            return
+        entries_by_id[job_id] = {
+            "id": f"li-{job_id}",
+            "job_url": canonical_url,
+            "title": title_hint or f"LinkedIn Stelle {job_id}",
+            "company": company_hint or "Unbekannter Arbeitgeber",
+            "location": location_hint or fallback_location or "Deutschland",
+            "description": desc_hint,
+            "date_posted": "",
+        }
+
+    # Parse alert text line-by-line so nearby Title / Company / Location lines attach to the URL
+    lines = [ln.strip() for ln in alert_str.splitlines()]
+    for idx, line in enumerate(lines):
+        for found_url in URL_REGEX.findall(line):
+            if "linkedin.com" not in found_url.lower():
+                continue
+            prev_lines = [ln for ln in lines[max(0, idx - 3):idx] if ln and "http" not in ln.lower()]
+            title_h = prev_lines[-3] if len(prev_lines) >= 3 else (prev_lines[0] if prev_lines else "")
+            comp_h = prev_lines[-2] if len(prev_lines) >= 3 else (prev_lines[1] if len(prev_lines) >= 2 else "")
+            loc_h = prev_lines[-1] if len(prev_lines) >= 3 else ""
+            _register(found_url, title_hint=title_h, company_hint=comp_h, location_hint=loc_h, desc_hint=line)
+
+    for u in raw_urls:
+        _register(u)
+
+    normalized: List[Dict[str, Any]] = []
+    for raw_row in entries_by_id.values():
+        rec = normalize_linkedin_row(
+            raw_row,
+            mode=mode,
+            fallback_location=fallback_location,
+        )
+        if rec:
+            rec["discovery_engine"] = "linkedin-import"
+            normalized.append(rec)
+    return normalized
+
+
+class LinkedInSQLiteCache:
+    """Persistent bounded SQLite cache for LinkedIn vacancies and crawled employer domains."""
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        *,
+        vacancy_ttl_s: float = VACANCY_CACHE_TTL_S,
+        domain_ttl_s: float = DOMAIN_CACHE_TTL_S,
+        enabled: bool = True,
+    ):
+        self.db_path = Path(db_path or DEFAULT_DB_PATH)
+        self.vacancy_ttl_s = float(vacancy_ttl_s)
+        self.domain_ttl_s = float(domain_ttl_s)
+        self.enabled = bool(enabled)
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def _connect(self):
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS li_vacancy_cache ("
+            "linkedin_job_id TEXT PRIMARY KEY, "
+            "data TEXT NOT NULL, "
+            "has_description INTEGER NOT NULL DEFAULT 0, "
+            "updated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS li_domain_cache ("
+            "domain TEXT PRIMARY KEY, "
+            "data TEXT NOT NULL, "
+            "updated_at REAL NOT NULL)"
+        )
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def get_vacancy(self, job_key: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not job_key:
+            return None
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT data, updated_at FROM li_vacancy_cache WHERE linkedin_job_id=?",
+                (job_key,),
+            ).fetchone()
+            if not row:
+                return None
+            if (now - float(row[1])) > self.vacancy_ttl_s:
+                conn.execute("DELETE FROM li_vacancy_cache WHERE linkedin_job_id=?", (job_key,))
+                return None
+            try:
+                return json.loads(row[0])
+            except Exception:
+                return None
+
+    def put_vacancies(self, records: List[Dict[str, Any]]) -> None:
+        if not self.enabled or not records:
+            return
+        now = time.time()
+        rows_to_write: List[Tuple[str, str, int, float]] = []
+        for rec in records:
+            key = str(rec.get("linkedin_job_id") or rec.get("reference") or "").strip()
+            if not key:
+                continue
+            has_desc = 1 if _clean_scalar(rec.get("description")) else 0
+            rows_to_write.append((key, json.dumps(rec, ensure_ascii=False), has_desc, now))
+        if not rows_to_write:
+            return
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO li_vacancy_cache (linkedin_job_id, data, has_description, updated_at) VALUES (?, ?, ?, ?)",
+                rows_to_write,
+            )
+
+    def get_domain(self, domain_key: str) -> Optional[Dict[str, Any]]:
+        if not self.enabled or not domain_key:
+            return None
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT data, updated_at FROM li_domain_cache WHERE domain=?",
+                (domain_key,),
+            ).fetchone()
+            if not row:
+                return None
+            if (now - float(row[1])) > self.domain_ttl_s:
+                conn.execute("DELETE FROM li_domain_cache WHERE domain=?", (domain_key,))
+                return None
+            try:
+                return json.loads(row[0])
+            except Exception:
+                return None
+
+    def put_domain(self, domain_key: str, data: Dict[str, Any]) -> None:
+        if not self.enabled or not domain_key:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO li_domain_cache (domain, data, updated_at) VALUES (?, ?, ?)",
+                (domain_key, json.dumps(data or {}, ensure_ascii=False), time.time()),
+            )
+
+
 def _is_valid_business_email(addr: str) -> bool:
     clean = str(addr or "").strip().strip(".,;:\"'<>()[]").lower()
     if not clean or "@" not in clean or " " in clean:
@@ -657,14 +979,21 @@ def normalize_linkedin_row(
     apply_url = direct_app_url or job_url or employer_website
 
     raw_id = _clean_scalar(row.get("id"))
-    if raw_id:
+    linkedin_job_id = extract_linkedin_job_id(job_url, raw_id)
+    if linkedin_job_id:
+        reference = f"li-{linkedin_job_id}"
+        if not job_url:
+            job_url = f"https://www.linkedin.com/jobs/view/{linkedin_job_id}"
+    elif raw_id:
         reference = raw_id
     elif job_url:
-        m = re.search(r"/jobs/view/(\d+)", job_url)
-        reference = f"li-{m.group(1)}" if m else "li-" + hashlib.sha256(job_url.encode("utf-8")).hexdigest()[:12]
+        reference = "li-" + hashlib.sha256(job_url.encode("utf-8")).hexdigest()[:12]
     else:
         sig = f"{title.lower()}|{company.lower()}|{city.lower()}"
         reference = "li-" + hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+
+    arbeitsgeber = _clean_scalar(row.get("arbeitsgeber") or row.get("employer_name")) or company
+    start_date = _clean_scalar(row.get("start_date")) or extract_apprenticeship_start_date(title, description)
 
     # Collect inline emails from JobSpy + description text
     inline_emails = sanitize_and_rank_emails(row.get("emails"))
@@ -704,14 +1033,15 @@ def normalize_linkedin_row(
     is_ausbildung = str(mode or "ausbildung").strip().lower() == "ausbildung"
     return {
         "reference": reference,
+        "linkedin_job_id": linkedin_job_id,
         "title": title,
         "company": company,
-        "arbeitsgeber": company,
+        "arbeitsgeber": arbeitsgeber,
         "location": location,
         "city": city,
         "description": description,
         "published_date": published_date,
-        "start_date": "",
+        "start_date": start_date,
         "hauptberuf": search_keyword or title,
         "category_id": category_id,
         "email": primary_email,
@@ -749,6 +1079,7 @@ def enrich_linkedin_record_with_crawler(
     crawler: Any = None,
     domain_cache: Optional[Dict[str, Dict[str, Any]]] = None,
     cache_lock: Optional[threading.Lock] = None,
+    persistent_cache: Optional[LinkedInSQLiteCache] = None,
 ) -> Dict[str, Any]:
     """
     Use JobScout's existing FastWebCrawler on `employer_website` to discover public
@@ -771,6 +1102,15 @@ def enrich_linkedin_record_with_crawler(
         else:
             crawl_res = domain_cache.get(domain_key)
 
+    if crawl_res is None and persistent_cache is not None:
+        crawl_res = persistent_cache.get_domain(domain_key)
+        if crawl_res is not None and domain_cache is not None:
+            if cache_lock:
+                with cache_lock:
+                    domain_cache[domain_key] = crawl_res
+            else:
+                domain_cache[domain_key] = crawl_res
+
     if crawl_res is None:
         if crawler is None:
             from scraper.fast_web_crawler import FastWebCrawler
@@ -786,6 +1126,8 @@ def enrich_linkedin_record_with_crawler(
                     domain_cache[domain_key] = crawl_res
             else:
                 domain_cache[domain_key] = crawl_res
+        if persistent_cache is not None and crawl_res:
+            persistent_cache.put_domain(domain_key, crawl_res)
 
     crawled_emails = sanitize_and_rank_emails(
         [crawl_res.get("primary_email")] + list(crawl_res.get("emails") or [])
@@ -839,12 +1181,14 @@ class LinkedInJobSpyScraper:
         *,
         results_wanted: Optional[int] = DEFAULT_RESULTS_WANTED,
         distance: int = DEFAULT_DISTANCE_KM,
-        fetch_description: bool = True,
-        crawl_emails: bool = True,
+        fetch_description: bool = False,
+        crawl_emails: bool = False,
         request_delay_seconds: float = DEFAULT_REQUEST_DELAY_S,
         inactivity_timeout_seconds: int = DEFAULT_INACTIVITY_TIMEOUT_S,
         proxies: Optional[Any] = None,
         crawler: Any = None,
+        cache_db_path: Optional[Path] = None,
+        use_persistent_cache: Optional[bool] = None,
     ):
         self.results_wanted = clamp_results_wanted(results_wanted, default=DEFAULT_RESULTS_WANTED)
         self.distance = clamp_distance(distance)
@@ -856,10 +1200,20 @@ class LinkedInJobSpyScraper:
         self.crawler = crawler
         self._domain_cache: Dict[str, Dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
+        if use_persistent_cache is None:
+            # Never touch production SQLite during pytest unless an explicit cache_db_path is passed
+            in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+            cache_enabled = (cache_db_path is not None) or (not in_pytest)
+        else:
+            cache_enabled = bool(use_persistent_cache)
+        self.sqlite_cache = LinkedInSQLiteCache(db_path=cache_db_path, enabled=cache_enabled)
         self.coverage_info: Dict[str, Any] = {}
         self.last_source_error = ""
         self.last_source_warnings: List[str] = []
         self.last_raw_count = 0
+        self.last_rejected_count = 0
+        self.last_cache_hits = 0
+        self.last_retry_after_seconds: Optional[float] = None
 
     @classmethod
     def get_engine_status(cls) -> Dict[str, Any]:
@@ -892,8 +1246,8 @@ class LinkedInJobSpyScraper:
                 "max_results_wanted": None,
                 "page_chunk_size": LINKEDIN_PAGE_CHUNK_SIZE,
                 "distance": DEFAULT_DISTANCE_KM,
-                "fetch_description": True,
-                "crawl_emails": True,
+                "fetch_description": False,
+                "crawl_emails": False,
                 "request_delay_seconds": DEFAULT_REQUEST_DELAY_S,
                 "inactivity_timeout_seconds": DEFAULT_INACTIVITY_TIMEOUT_S,
                 "source_limit_note": "LinkedIn guest job search enforces pagination ceilings (~1,000 results/query) and rate limits; results may be partial.",
@@ -942,7 +1296,10 @@ class LinkedInJobSpyScraper:
                 sig_params = inspect.signature(scrape_fn).parameters
             except (TypeError, ValueError):
                 sig_params = {}
-            if "fetch_description" in sig_params or not sig_params:
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            if "fetch_description" in sig_params or not sig_params or (
+                has_var_kw and "linkedin_fetch_description" not in sig_params
+            ):
                 kwargs["fetch_description"] = bool(fetch_description)
             elif "linkedin_fetch_description" in sig_params:
                 kwargs["linkedin_fetch_description"] = bool(fetch_description)
@@ -950,6 +1307,118 @@ class LinkedInJobSpyScraper:
             kwargs["fetch_description"] = bool(fetch_description)
 
         return kwargs
+
+    def _merge_cached_vacancy(self, rec: Dict[str, Any]) -> bool:
+        """Merge cached description/contact/date fields into a lightweight vacancy record. Returns True on cache hit."""
+        cache_key = str(rec.get("linkedin_job_id") or rec.get("reference") or "").strip()
+        if not cache_key or not self.sqlite_cache.enabled:
+            return False
+        cached = self.sqlite_cache.get_vacancy(cache_key)
+        if not cached:
+            return False
+        for fld in (
+            "description",
+            "employer_website",
+            "website",
+            "direct_application_url",
+            "form_link",
+            "email",
+            "email_type",
+            "phone",
+            "contact_person",
+            "anrede",
+        ):
+            if not _clean_scalar(rec.get(fld)) and _clean_scalar(cached.get(fld)):
+                rec[fld] = cached[fld]
+        if not rec.get("emails") and cached.get("emails"):
+            rec["emails"] = list(cached["emails"])
+        if cached.get("email_extracted") and not rec.get("email_extracted"):
+            rec["email_extracted"] = True
+        if cached.get("has_form") and not rec.get("has_form"):
+            rec["has_form"] = True
+        if not _clean_scalar(rec.get("start_date")):
+            rec["start_date"] = (
+                _clean_scalar(cached.get("start_date"))
+                or extract_apprenticeship_start_date(rec.get("title", ""), rec.get("description", ""))
+            )
+        if rec.get("email"):
+            rec["extraction_status"] = "email_found"
+        elif rec.get("has_form"):
+            rec["extraction_status"] = "form_found"
+        return True
+
+    def enrich_vacancies(
+        self,
+        records: List[Dict[str, Any]],
+        *,
+        crawl_emails: bool = True,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_log: Optional[Callable[[str, str], None]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Separate enrichment stage: enrich discovered LinkedIn vacancies via
+        JobScout's Auto-Extract Contacts / FastWebCrawler + ApplicationFormDiscovery
+        on permitted employer websites (never bypassing LinkedIn auth/CAPTCHA).
+        """
+        if not records:
+            return []
+        enriched: List[Dict[str, Any]] = []
+        for idx, rec in enumerate(records):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            self._merge_cached_vacancy(rec)
+            if crawl_emails and rec.get("employer_website") and not rec.get("email"):
+                enrich_linkedin_record_with_crawler(
+                    rec,
+                    crawler=self.crawler,
+                    domain_cache=self._domain_cache,
+                    cache_lock=self._cache_lock,
+                    persistent_cache=self.sqlite_cache,
+                )
+            enriched.append(rec)
+            if on_progress and (idx + 1) % 5 == 0:
+                try:
+                    on_progress({"enriched": idx + 1, "total": len(records)})
+                except Exception:
+                    pass
+        if self.sqlite_cache.enabled and enriched:
+            self.sqlite_cache.put_vacancies(enriched)
+        if on_log:
+            emails_cnt = sum(1 for r in enriched if r.get("email"))
+            on_log("info", f"LinkedIn enrichment complete: {len(enriched)} vacancies, {emails_cnt} emails.")
+        return enriched
+
+    def import_job_urls(
+        self,
+        job_urls: Optional[Any] = None,
+        alert_text: str = "",
+        *,
+        mode: str = "ausbildung",
+        fallback_location: str = "Deutschland",
+        crawl_emails: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """Import user-provided LinkedIn job URLs / job alerts, reuse SQLite cache, and persist."""
+        records = parse_linkedin_job_import(
+            job_urls=job_urls,
+            alert_text=alert_text,
+            mode=mode,
+            fallback_location=fallback_location,
+        )
+        eff_crawl = self.crawl_emails if crawl_emails is None else bool(crawl_emails)
+        for rec in records:
+            self._merge_cached_vacancy(rec)
+            if eff_crawl and rec.get("employer_website") and not rec.get("email"):
+                enrich_linkedin_record_with_crawler(
+                    rec,
+                    crawler=self.crawler,
+                    domain_cache=self._domain_cache,
+                    cache_lock=self._cache_lock,
+                    persistent_cache=self.sqlite_cache,
+                )
+        if self.sqlite_cache.enabled and records:
+            self.sqlite_cache.put_vacancies(records)
+        return records
 
     def scrape_single_query(
         self,
@@ -968,7 +1437,7 @@ class LinkedInJobSpyScraper:
         offset: int = 0,
         site_name: Any = None,
     ) -> List[Dict[str, Any]]:
-        """Run one LinkedIn-only JobSpy query and normalize + enrich rows."""
+        """Run one LinkedIn-only JobSpy query and normalize + cache/enrich rows."""
         import jobspy
 
         eff_results = clamp_results_wanted(
@@ -1000,6 +1469,13 @@ class LinkedInJobSpyScraper:
         self.last_source_error = str((attrs.get("errors") or {}).get("linkedin") or "")
         self.last_source_warnings = list((attrs.get("warnings") or {}).get("linkedin") or [])
         self.last_raw_count = 0 if df is None else len(df)
+        self.last_rejected_count = 0
+        self.last_cache_hits = 0
+        self.last_retry_after_seconds = (
+            parse_retry_after_seconds(attrs.get("retry_after"))
+            or parse_retry_after_seconds(attrs.get("headers"))
+            or parse_retry_after_seconds(self.last_source_error)
+        )
         if df is None or getattr(df, "empty", True):
             if self.last_source_error:
                 raise RuntimeError(self.last_source_error)
@@ -1016,15 +1492,21 @@ class LinkedInJobSpyScraper:
                 fallback_location=location,
             )
             if not rec:
+                self.last_rejected_count += 1
                 continue
+            if self._merge_cached_vacancy(rec):
+                self.last_cache_hits += 1
             if eff_crawl_emails and rec.get("employer_website") and not rec.get("email"):
                 enrich_linkedin_record_with_crawler(
                     rec,
                     crawler=self.crawler,
                     domain_cache=self._domain_cache,
                     cache_lock=self._cache_lock,
+                    persistent_cache=self.sqlite_cache,
                 )
             normalized.append(rec)
+        if self.sqlite_cache.enabled and normalized:
+            self.sqlite_cache.put_vacancies(normalized)
         return normalized
 
     def _backoff(
@@ -1033,11 +1515,17 @@ class LinkedInJobSpyScraper:
         offset: int,
         cancel_event: Optional[threading.Event],
         on_log: Optional[Callable[[str, str], None]],
+        retry_after_s: Optional[float] = None,
     ) -> bool:
-        """Wait out a LinkedIn throttle. Returns False if cancelled while waiting."""
-        wait_s = RATE_LIMIT_BACKOFF_S[min(attempt, len(RATE_LIMIT_BACKOFF_S) - 1)]
+        """Wait out a LinkedIn throttle, honoring Retry-After when present. Returns False if cancelled."""
+        base_wait = RATE_LIMIT_BACKOFF_S[min(attempt, len(RATE_LIMIT_BACKOFF_S) - 1)]
+        if retry_after_s is not None and retry_after_s > 0:
+            wait_s = min(MAX_RETRY_AFTER_S, float(retry_after_s))
+        else:
+            wait_s = base_wait
+        ra_note = f" (Retry-After={int(round(retry_after_s))}s)" if retry_after_s else ""
         msg = (
-            f"LinkedIn rate limit (HTTP 429) at offset {offset}; waiting {int(wait_s)}s before retry "
+            f"LinkedIn rate limit (HTTP 429) at offset {offset}{ra_note}; waiting {int(round(wait_s))}s before retry "
             f"{attempt + 1}/{len(RATE_LIMIT_BACKOFF_S)}..."
         )
         logger.info(msg)
@@ -1079,12 +1567,16 @@ class LinkedInJobSpyScraper:
         offset = max(0, int(start_offset or 0))
         local_seen = seen_refs if seen_refs is not None else set()
         collected: List[Dict[str, Any]] = []
+        discovered_total = 0
         scanned_total = 0
+        rejected_total = 0
+        cache_hits_total = 0
         duplicates_total = 0
         pages_fetched = 0  # JobSpy calls
         linkedin_pages = 0  # LinkedIn result pages (10 cards each) those calls covered
         throttle_retries = 0
         throttle_events = 0
+        retry_after_waits = 0
         details_throttled = 0
         stop_reason = "exhausted"
         coverage_note = ""
@@ -1124,6 +1616,9 @@ class LinkedInJobSpyScraper:
             self.last_source_error = ""
             self.last_source_warnings = []
             self.last_raw_count = 0
+            self.last_rejected_count = 0
+            self.last_cache_hits = 0
+            self.last_retry_after_seconds = None
             page_start = offset
             try:
                 batch = self.scrape_single_query(
@@ -1143,10 +1638,13 @@ class LinkedInJobSpyScraper:
             except Exception as exc:
                 err_txt = str(exc)
                 is_rate = _is_rate_limit_error(err_txt)
+                retry_after_s = self.last_retry_after_seconds or parse_retry_after_seconds(err_txt)
                 if is_rate:
                     throttle_events += 1
                 if is_rate and throttle_retries < len(RATE_LIMIT_BACKOFF_S):
-                    if not self._backoff(throttle_retries, offset, cancel_event, on_log):
+                    if retry_after_s:
+                        retry_after_waits += 1
+                    if not self._backoff(throttle_retries, offset, cancel_event, on_log, retry_after_s=retry_after_s):
                         stop_reason = "cancelled"
                         coverage_note = f"LinkedIn query '{search_term}' cancelled at offset {offset}."
                         break
@@ -1166,6 +1664,9 @@ class LinkedInJobSpyScraper:
             # Count rows JobSpy returned (before normalization drops any), so the
             # offset and the "short page = end of results" check stay accurate.
             raw_count = max(len(batch), int(self.last_raw_count or 0))
+            discovered_total += raw_count
+            rejected_total += int(self.last_rejected_count or 0)
+            cache_hits_total += int(self.last_cache_hits or 0)
             page_error = str(self.last_source_error or "")
             throttled_mid_page = bool(page_error) and _is_rate_limit_error(page_error)
             page_details_throttled = sum(1 for w in self.last_source_warnings if _is_rate_limit_error(w))
@@ -1189,8 +1690,10 @@ class LinkedInJobSpyScraper:
             new_page_records: List[Dict[str, Any]] = []
             page_dups = 0
             for rec in batch:
-                ref = str(rec.get("reference") or rec.get("job_listing_url") or "")
+                li_id = str(rec.get("linkedin_job_id") or "").strip()
+                ref = f"li-{li_id}" if li_id else str(rec.get("reference") or rec.get("job_listing_url") or "")
                 if not ref:
+                    rejected_total += 1
                     continue
                 if ref in local_seen:
                     page_dups += 1
@@ -1219,6 +1722,7 @@ class LinkedInJobSpyScraper:
 
             if on_page:
                 try:
+                    page_missing_desc = sum(1 for r in new_page_records if not _clean_scalar(r.get("description")))
                     on_page(
                         new_page_records,
                         {
@@ -1226,6 +1730,11 @@ class LinkedInJobSpyScraper:
                             "page": page_start // LINKEDIN_JOBS_PER_PAGE + 1,
                             "offset": offset,
                             "raw_count": raw_count,
+                            "discovered_count": raw_count,
+                            "validated_count": len(batch),
+                            "rejected_count": int(self.last_rejected_count or 0),
+                            "cache_hits": int(self.last_cache_hits or 0),
+                            "missing_descriptions": page_missing_desc,
                             "accepted_count": len(new_page_records),
                             "duplicates_count": page_dups,
                             "total_accepted": len(collected),
@@ -1246,7 +1755,10 @@ class LinkedInJobSpyScraper:
                     coverage_note = _rate_limited_note()
                     _log("warning", coverage_note)
                     break
-                if not self._backoff(throttle_retries, offset, cancel_event, on_log):
+                retry_after_s = self.last_retry_after_seconds or parse_retry_after_seconds(page_error)
+                if retry_after_s:
+                    retry_after_waits += 1
+                if not self._backoff(throttle_retries, offset, cancel_event, on_log, retry_after_s=retry_after_s):
                     stop_reason = "cancelled"
                     coverage_note = f"LinkedIn query '{search_term}' cancelled at offset {offset}."
                     break
@@ -1289,18 +1801,28 @@ class LinkedInJobSpyScraper:
             f"HTTP 429 events={throttle_events}",
         )
 
+        missing_descriptions = sum(1 for r in collected if not _clean_scalar(r.get("description")))
+        suspended = stop_reason == "rate_limited"
         return {
             "records": collected,
+            "discovered": discovered_total,
+            "validated": scanned_total,
+            "rejected": rejected_total,
             "scanned": scanned_total,
             "accepted": len(collected),
             "duplicates": duplicates_total,
+            "missing_descriptions": missing_descriptions,
+            "cache_hits": cache_hits_total,
             "pages_fetched": pages_fetched,
             "linkedin_pages": linkedin_pages,
             "next_offset": offset,
             "stop_reason": stop_reason,
             "coverage_note": coverage_note,
             "throttle_events": throttle_events,
+            "retry_after_waits": retry_after_waits,
             "details_throttled": details_throttled,
+            "suspended": suspended,
+            "partial_coverage": stop_reason != "exhausted" or bool(details_throttled),
         }
 
     def fetch_jobs(
@@ -1318,6 +1840,7 @@ class LinkedInJobSpyScraper:
         proxies: Optional[Any] = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_batch: Optional[Callable[[List[Dict[str, Any]], Dict[str, Any]], None]] = None,
         on_log: Optional[Callable[[str, str], None]] = None,
     ) -> List[Dict[str, Any]]:
         """
@@ -1332,10 +1855,16 @@ class LinkedInJobSpyScraper:
 
         collected: List[Dict[str, Any]] = []
         seen_refs: Set[str] = set()
+        total_discovered = 0
+        total_validated = 0
+        total_rejected = 0
+        total_duplicates = 0
+        total_cache_hits = 0
         total_scanned = 0
         coverage_notes: List[str] = []
         last_stop_reason = "exhausted"
         throttle_events_total = 0
+        retry_after_waits_total = 0
         details_throttled_total = 0
 
         for idx, q_term in enumerate(queries):
@@ -1355,6 +1884,11 @@ class LinkedInJobSpyScraper:
             remaining = None if effective_limit is None else max(1, effective_limit - len(collected))
 
             def _page_progress(new_recs, meta):
+                if on_batch and new_recs:
+                    try:
+                        on_batch(new_recs, meta)
+                    except Exception:
+                        pass
                 if on_progress:
                     try:
                         on_progress({
@@ -1385,12 +1919,18 @@ class LinkedInJobSpyScraper:
                 on_log=on_log,
             )
             collected.extend(res["records"])
+            total_discovered += int(res.get("discovered") or res.get("scanned") or 0)
+            total_validated += int(res.get("validated") or res.get("scanned") or 0)
+            total_rejected += int(res.get("rejected") or 0)
+            total_duplicates += int(res.get("duplicates") or 0)
+            total_cache_hits += int(res.get("cache_hits") or 0)
             total_scanned += res["scanned"]
             # Keep the most severe stop reason across queries: one partial query
             # means the whole LinkedIn run is partial.
             if STOP_REASON_SEVERITY.get(res["stop_reason"], 0) >= STOP_REASON_SEVERITY.get(last_stop_reason, 0):
                 last_stop_reason = res["stop_reason"]
             throttle_events_total += int(res.get("throttle_events") or 0)
+            retry_after_waits_total += int(res.get("retry_after_waits") or 0)
             details_throttled_total += int(res.get("details_throttled") or 0)
             if res.get("coverage_note"):
                 coverage_notes.append(res["coverage_note"])
@@ -1420,15 +1960,26 @@ class LinkedInJobSpyScraper:
 
         # Only attach a coverage note when coverage is actually incomplete; an
         # exhausted run is full coverage and must not be flagged as partial.
+        missing_descriptions = sum(1 for r in collected if not _clean_scalar(r.get("description")))
+        complete = last_stop_reason == "exhausted" and not details_throttled_total
         self.coverage_info = {
             "stop_reason": last_stop_reason,
             "note": "; ".join(coverage_notes),
+            "discovered": total_discovered,
+            "validated": total_validated,
+            "rejected": total_rejected,
+            "duplicates": total_duplicates,
+            "missing_descriptions": missing_descriptions,
+            "cache_hits": total_cache_hits,
             "total_scanned": total_scanned,
             "total_accepted": len(collected),
             "custom_limit": effective_limit,
             "throttle_events": throttle_events_total,
+            "retry_after_waits": retry_after_waits_total,
             "details_throttled": details_throttled_total,
-            "complete": last_stop_reason == "exhausted" and not details_throttled_total,
+            "suspended": last_stop_reason == "rate_limited",
+            "partial_coverage": not complete,
+            "complete": complete,
         }
         if on_log:
             on_log(
@@ -1511,8 +2062,8 @@ class LinkedInJobSpyManager:
         results_wanted = clamp_results_wanted(raw_rw, default=DEFAULT_RESULTS_WANTED)
         hours_old = clamp_hours_old(payload.get("hours_old"))
         distance = clamp_distance(payload.get("distance"), DEFAULT_DISTANCE_KM)
-        fetch_description = bool(payload.get("fetch_description", True))
-        crawl_emails = bool(payload.get("crawl_emails", True))
+        fetch_description = bool(payload.get("fetch_description", False))
+        crawl_emails = bool(payload.get("crawl_emails", False))
         save_to_ausbildung_cards = bool(payload.get("save_to_ausbildung_cards", True))
         is_remote = payload.get("is_remote") if isinstance(payload.get("is_remote"), bool) else None
         request_delay = clamp_request_delay(payload.get("request_delay_seconds"), DEFAULT_REQUEST_DELAY_S)
@@ -1524,8 +2075,14 @@ class LinkedInJobSpyManager:
         else:
             max_total_results = None
 
+        job_urls = payload.get("job_urls")
+        alert_text = str(payload.get("alert_text") or payload.get("job_alert_text") or "").strip()
+        has_import = bool(job_urls or alert_text)
+
         custom_keyword = str(payload.get("keyword") or "").strip()
-        if custom_keyword and not cat_ids:
+        if has_import and not custom_keyword and not cat_ids:
+            queries = []
+        elif custom_keyword and not cat_ids:
             entry = match_catalog_entry(custom_keyword)
             if entry:
                 cat_ids = [entry["id"]]
@@ -1570,6 +2127,8 @@ class LinkedInJobSpyManager:
             "request_delay_seconds": request_delay,
             "inactivity_timeout_seconds": inactivity_timeout,
             "max_total_results": max_total_results,
+            "job_urls": job_urls,
+            "alert_text": alert_text,
             "queries": queries,
         }
 
@@ -1628,15 +2187,24 @@ class LinkedInJobSpyManager:
     def _run_worker(self, state: Dict[str, Any], cancel_ev: threading.Event) -> None:
         filters = state["filters"]
         queries = state["queries"]
-        scraper = self.scraper_factory(
-            results_wanted=filters["results_wanted"],
-            distance=filters["distance"],
-            fetch_description=filters["fetch_description"],
-            crawl_emails=filters["crawl_emails"],
-            request_delay_seconds=filters["request_delay_seconds"],
-            inactivity_timeout_seconds=filters.get("inactivity_timeout_seconds", DEFAULT_INACTIVITY_TIMEOUT_S),
-            crawler=self.crawler,
-        )
+        scraper_kwargs: Dict[str, Any] = {
+            "results_wanted": filters["results_wanted"],
+            "distance": filters["distance"],
+            "fetch_description": filters["fetch_description"],
+            "crawl_emails": filters["crawl_emails"],
+            "request_delay_seconds": filters["request_delay_seconds"],
+            "inactivity_timeout_seconds": filters.get("inactivity_timeout_seconds", DEFAULT_INACTIVITY_TIMEOUT_S),
+            "crawler": self.crawler,
+        }
+        try:
+            fac_params = inspect.signature(self.scraper_factory).parameters
+            if "cache_db_path" in fac_params:
+                scraper_kwargs["cache_db_path"] = self.db_path
+            if "use_persistent_cache" in fac_params:
+                scraper_kwargs["use_persistent_cache"] = True
+        except Exception:
+            pass
+        scraper = self.scraper_factory(**scraper_kwargs)
         seen_set = set(state.get("seen_refs") or [])
         completed_set = set(state.get("completed_queries") or [])
         max_total = filters.get("max_total_results")
@@ -1645,6 +2213,39 @@ class LinkedInJobSpyManager:
         resume_offset = int(state.get("query_offset") or 0)
 
         try:
+            # Handle user-provided LinkedIn job URLs / job-alert imports immediately
+            if (filters.get("job_urls") or filters.get("alert_text")) and not state.get("_import_done"):
+                imported = scraper.import_job_urls(
+                    job_urls=filters.get("job_urls"),
+                    alert_text=filters.get("alert_text") or "",
+                    mode=filters["mode"],
+                    fallback_location=filters.get("location") or "Deutschland",
+                    crawl_emails=filters["crawl_emails"],
+                )
+                fresh_imports: List[Dict[str, Any]] = []
+                fresh_refs: List[str] = []
+                for rec in imported:
+                    li_id = str(rec.get("linkedin_job_id") or "").strip()
+                    ref = f"li-{li_id}" if li_id else str(rec.get("reference") or rec.get("job_listing_url") or "")
+                    if not ref or ref in seen_set:
+                        state["duplicates"] = int(state.get("duplicates") or 0) + 1
+                        continue
+                    seen_set.add(ref)
+                    fresh_refs.append(ref)
+                    fresh_imports.append(rec)
+                    if rec.get("email"):
+                        state["emails_found"] = int(state.get("emails_found") or 0) + 1
+                    if not _clean_scalar(rec.get("description")):
+                        state["missing_descriptions"] = int(state.get("missing_descriptions") or 0) + 1
+                state["discovered"] = int(state.get("discovered") or 0) + len(imported)
+                state["validated"] = int(state.get("validated") or 0) + len(imported)
+                state["scanned"] = int(state.get("scanned") or 0) + len(imported)
+                state["_import_done"] = True
+                if fresh_imports:
+                    self._append_log(state, "info", f"Imported {len(fresh_imports)} LinkedIn job URL(s) from user input.")
+                    self._save_state(state, new_records=fresh_imports, new_refs=fresh_refs)
+                else:
+                    self._save_state(state)
             for idx in range(start_idx, len(queries)):
                 cur_total = int(state.get("_persisted_results") or 0)
                 if cancel_ev.is_set() or (max_total and cur_total >= max_total):
@@ -1681,12 +2282,18 @@ class LinkedInJobSpyManager:
                 new_for_category: List[Dict[str, Any]] = []
 
                 def _on_page(page_records: List[Dict[str, Any]], meta: Dict[str, Any]) -> None:
+                    state["discovered"] = int(state.get("discovered") or 0) + int(meta.get("discovered_count") or meta.get("raw_count") or 0)
+                    state["validated"] = int(state.get("validated") or 0) + int(meta.get("validated_count") or len(page_records))
+                    state["rejected"] = int(state.get("rejected") or 0) + int(meta.get("rejected_count") or 0)
+                    state["cache_hits"] = int(state.get("cache_hits") or 0) + int(meta.get("cache_hits") or 0)
+                    state["missing_descriptions"] = int(state.get("missing_descriptions") or 0) + int(meta.get("missing_descriptions") or 0)
                     state["scanned"] = int(state.get("scanned") or 0) + int(meta.get("raw_count") or 0)
                     state["duplicates"] = int(state.get("duplicates") or 0) + int(meta.get("duplicates_count") or 0)
                     state["query_offset"] = int(meta.get("offset") or 0)
                     new_refs_batch: List[str] = []
                     for rec in page_records:
-                        ref = str(rec.get("reference") or rec.get("job_listing_url") or "")
+                        li_id = str(rec.get("linkedin_job_id") or "").strip()
+                        ref = f"li-{li_id}" if li_id else str(rec.get("reference") or rec.get("job_listing_url") or "")
                         if ref:
                             new_refs_batch.append(ref)
                         if rec.get("email"):
@@ -1738,7 +2345,11 @@ class LinkedInJobSpyManager:
                 if page_res.get("stop_reason") == "rate_limited":
                     state["errors"] = int(state.get("errors") or 0) + 1
                     state["last_error"] = page_res.get("coverage_note") or "LinkedIn rate limit reached"
-                    state["status"] = "completed"
+                    state["status"] = "rate_limited"
+                    state["suspended"] = True
+                    state["partial_coverage"] = True
+                    state["retry_after_waits"] = int(state.get("retry_after_waits") or 0) + int(page_res.get("retry_after_waits") or 0)
+                    state["suspended_until"] = (datetime.now(timezone.utc) + timedelta(seconds=SUSPEND_COOLDOWN_S)).isoformat()
                     self._append_log(state, "warning", state["last_error"])
                     self._save_state(state)
                     return
@@ -1831,10 +2442,18 @@ class LinkedInJobSpyManager:
             "current_query": filters["queries"][0]["search_term"] if filters["queries"] else "",
             "current_category": filters["queries"][0]["category_title"] if filters["queries"] else "",
             "scanned": 0,
+            "discovered": 0,
+            "validated": 0,
             "accepted": 0,
             "rejected": 0,
             "unique_count": 0,
             "duplicates": 0,
+            "missing_descriptions": 0,
+            "cache_hits": 0,
+            "retry_after_waits": 0,
+            "partial_coverage": False,
+            "suspended": False,
+            "suspended_until": "",
             "emails_found": 0,
             "websites_crawled": 0,
             "errors": 0,
@@ -1919,6 +2538,8 @@ class LinkedInJobSpyManager:
             state["_persisted_results"] = int(res_count or 0)
             state["_persisted_refs"] = len(state["seen_refs"])
             state["status"] = "running"
+            state["suspended"] = False
+            state["suspended_until"] = ""
             self._append_log(
                 state,
                 "info",

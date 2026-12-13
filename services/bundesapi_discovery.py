@@ -6,6 +6,7 @@ import hashlib
 import logging
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
@@ -22,6 +23,16 @@ log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 _ACTIVE_WORKERS = {}
 _WORKER_LOCK = threading.RLock()
+_TERMINAL_STATUSES = {"completed", "limited", "failed", "cancelled", "interrupted"}
+_STALE_HEARTBEAT_SECONDS = 300.0
+
+
+class BundesAPILockError(ValueError):
+    """Raised when a genuinely active BundesAPI job already holds the execution lock."""
+
+    def __init__(self, message: str, blocking_job: dict | None = None):
+        super().__init__(message)
+        self.blocking_job = blocking_job or {}
 
 
 def catalog_queries(category_ids=None):
@@ -79,7 +90,123 @@ class BundesAPIDiscovery:
         self.lock, self.workers = _WORKER_LOCK, _ACTIVE_WORKERS
         self.local = threading.local()
         self.schema_ready = False
+        self._orphans_recovered = False
         self.enrichment_cache = {}
+
+    @staticmethod
+    def _entry_event(entry):
+        return entry.get("event") if isinstance(entry, dict) else entry
+
+    @staticmethod
+    def _entry_thread(entry):
+        return entry.get("thread") if isinstance(entry, dict) else None
+
+    @staticmethod
+    def _profession_label(state: dict) -> str:
+        queries = state.get("queries") or []
+        if len(queries) == 1:
+            return str(queries[0].get("title") or queries[0].get("keyword") or "")
+        if len(queries) > 1:
+            first = str(queries[0].get("title") or queries[0].get("keyword") or "")
+            return f"{first} (+{len(queries) - 1} more)"
+        return ""
+
+    def _is_worker_alive(self, job_id: str, entry) -> bool:
+        if entry is None:
+            return False
+        if isinstance(entry, dict):
+            thread = entry.get("thread")
+            if thread is not None and not thread.is_alive():
+                return False
+            hb = entry.get("heartbeat_at")
+            if thread is None and hb is not None and (time.monotonic() - float(hb)) > 30.0:
+                return False
+            if hb is not None and (time.monotonic() - float(hb)) > _STALE_HEARTBEAT_SECONDS:
+                if thread is None or not thread.is_alive():
+                    return False
+        else:
+            # Legacy bare threading.Event injected by tests
+            if entry.is_set():
+                return False
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT state FROM discovery_jobs WHERE id=?", (job_id,)).fetchone()
+                if row:
+                    db_state = json.loads(row[0])
+                    if db_state.get("status") in _TERMINAL_STATUSES:
+                        return False
+        except Exception:
+            pass
+        return True
+
+    def _reap_stale_workers(self) -> int:
+        """Remove dead/terminal worker entries while never touching genuinely live workers."""
+        reaped = 0
+        with self.lock:
+            for jid, entry in list(self.workers.items()):
+                if not self._is_worker_alive(jid, entry):
+                    self.workers.pop(jid, None)
+                    reaped += 1
+                    try:
+                        with self._connect() as conn, conn:
+                            row = conn.execute("SELECT state FROM discovery_jobs WHERE id=?", (jid,)).fetchone()
+                            if row:
+                                db_state = json.loads(row[0])
+                                if db_state.get("status") in {"running", "pending"}:
+                                    db_state["status"] = "interrupted"
+                                    db_state["last_error"] = db_state.get("last_error") or "Recovered stale BundesAPI lock after worker exit"
+                                    db_state["updated_at"] = datetime.now(timezone.utc).isoformat()
+                                    conn.execute("INSERT OR REPLACE INTO discovery_jobs VALUES (?, ?)", (jid, json.dumps(db_state, ensure_ascii=False)))
+                    except Exception:
+                        log.debug("Failed updating reaped BundesAPI job %s", jid, exc_info=True)
+        return reaped
+
+    def recover_orphaned_jobs(self) -> int:
+        """Mark any DB jobs left in 'running' state without a live worker as 'interrupted'."""
+        recovered = 0
+        with self.lock:
+            self._reap_stale_workers()
+            if not self.db_path.exists():
+                self._orphans_recovered = True
+                return 0
+            try:
+                with self._connect() as conn, conn:
+                    rows = conn.execute("SELECT id, state FROM discovery_jobs").fetchall()
+                    for jid, raw_state in rows:
+                        if jid in self.workers:
+                            continue
+                        try:
+                            st = json.loads(raw_state)
+                        except Exception:
+                            continue
+                        if st.get("status") == "running":
+                            st["status"] = "interrupted"
+                            st["last_error"] = st.get("last_error") or "Interrupted by application restart; resume or start a new search"
+                            st["updated_at"] = datetime.now(timezone.utc).isoformat()
+                            conn.execute("INSERT OR REPLACE INTO discovery_jobs VALUES (?, ?)", (jid, json.dumps(st, ensure_ascii=False)))
+                            recovered += 1
+            except Exception:
+                log.warning("BundesAPI orphan recovery failed", exc_info=True)
+            self._orphans_recovered = True
+        return recovered
+
+    def active_job(self) -> dict | None:
+        """Return metadata for the currently active live BundesAPI job, if any."""
+        with self.lock:
+            self._reap_stale_workers()
+            for jid, entry in list(self.workers.items()):
+                if not self._is_worker_alive(jid, entry):
+                    continue
+                st = self.status(jid) or {}
+                return {
+                    "id": jid,
+                    "profession": (entry.get("profession") if isinstance(entry, dict) else "") or self._profession_label(st),
+                    "status": st.get("status") or "running",
+                    "started_at": (entry.get("started_at") if isinstance(entry, dict) else "") or st.get("created_at") or "",
+                    "phase": st.get("phase") or "discovery",
+                    "result_count": int(st.get("result_count") or 0),
+                }
+        return None
 
     @contextmanager
     def _connect(self):
@@ -134,6 +261,10 @@ class BundesAPIDiscovery:
             current = dict(getattr(state["_client"], "metrics", {}))
             metrics["http"] = {key: state.get("_http_base", {}).get(key, 0) + value for key, value in current.items()}
         state["updated_at"] = datetime.now(timezone.utc).isoformat()
+        with self.lock:
+            cur_entry = self.workers.get(state["id"])
+            if isinstance(cur_entry, dict):
+                cur_entry["heartbeat_at"] = time.monotonic()
         dirty = state.get("_dirty", {})
         with self.lock, self._connect() as conn, conn:
             for position, row in dirty.items():
@@ -190,9 +321,14 @@ class BundesAPIDiscovery:
             if not row:
                 return None
             state = json.loads(row[0])
-            if state["status"] == "running" and job_id not in self.workers:
+            entry = self.workers.get(job_id)
+            if entry is not None and not self._is_worker_alive(job_id, entry):
+                self.workers.pop(job_id, None)
+                entry = None
+            if state["status"] == "running" and entry is None:
                 state["status"] = "interrupted"
-            if job_id in self.workers and self.workers[job_id].is_set():
+            ev = self._entry_event(entry)
+            if ev is not None and ev.is_set():
                 state["cancellation_requested"] = True
             if include_results:
                 state["results"] = [json.loads(r[0]) for r in conn.execute(
@@ -212,8 +348,16 @@ class BundesAPIDiscovery:
             "detail_missing": 0, "enrichment_errors": 0, "coverage": [], "last_error": "",
             "page_signatures": [], "metrics": {}, "created_at": datetime.now(timezone.utc).isoformat()}
         with self.lock:
+            if not self._orphans_recovered:
+                self.recover_orphaned_jobs()
+            else:
+                self._reap_stale_workers()
             if self.workers:
-                raise ValueError("Another BundesAPI job is running; cancel or finish it first")
+                blocker = self.active_job()
+                raise BundesAPILockError(
+                    "Another BundesAPI job is running; cancel or finish it first",
+                    blocking_job=blocker,
+                )
             self._save(state)
         self.resume(state["id"], background=background)
         return self.status(state["id"])
@@ -227,8 +371,13 @@ class BundesAPIDiscovery:
     def resume(self, job_id, background=True, enrichment_only=False):
         require_authorization()
         with self.lock:
+            self._reap_stale_workers()
             if self.workers:
-                raise ValueError("Job is still running; wait for cancellation to finish")
+                blocker = self.active_job()
+                raise BundesAPILockError(
+                    "Job is still running; wait for cancellation to finish",
+                    blocking_job=blocker,
+                )
             state = self.status(job_id, include_results=True)
             if not state:
                 raise KeyError(job_id)
@@ -253,20 +402,56 @@ class BundesAPIDiscovery:
                 if state.get("pending_page"):
                     state["_new_page"] = (state["query_index"], state["page"], state["pending_page"])
             event = self.external_cancel or threading.Event()
-            self.workers[job_id] = event
+            owner_token = uuid.uuid4().hex
+            self.workers[job_id] = {
+                "event": event,
+                "thread": None if background else threading.current_thread(),
+                "owner_token": owner_token,
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "heartbeat_at": time.monotonic(),
+                "profession": self._profession_label(state),
+            }
             state["status"], state["last_error"] = "running", ""
             self._save(state)
         if background:
-            threading.Thread(target=self._run, args=(state, event), daemon=True, name=f"bundesapi-{job_id[:8]}").start()
+            t = threading.Thread(target=self._run, args=(state, event, owner_token), daemon=True, name=f"bundesapi-{job_id[:8]}")
+            with self.lock:
+                entry = self.workers.get(job_id)
+                if isinstance(entry, dict):
+                    entry["thread"] = t
+            try:
+                t.start()
+            except Exception:
+                with self.lock:
+                    cur = self.workers.get(job_id)
+                    if isinstance(cur, dict) and cur.get("owner_token") == owner_token:
+                        self.workers.pop(job_id, None)
+                raise
         else:
-            self._run(state, event)
+            self._run(state, event, owner_token)
 
     def cancel(self, job_id):
         with self.lock:
-            event = self.workers.get(job_id)
-            if event:
-                event.set()  # Previously committed listing/detail rows are already downloadable.
-                return True
+            entry = self.workers.get(job_id)
+            if entry is not None:
+                ev = self._entry_event(entry)
+                if ev is not None:
+                    ev.set()  # Previously committed listing/detail rows are already downloadable.
+                thread = self._entry_thread(entry)
+                if thread is not None and not thread.is_alive():
+                    self.workers.pop(job_id, None)
+                else:
+                    return True
+            # Also allow cancelling orphaned/stale DB jobs not backed by a live thread
+            with self._connect() as conn, conn:
+                row = conn.execute("SELECT state FROM discovery_jobs WHERE id=?", (job_id,)).fetchone()
+                if row:
+                    st = json.loads(row[0])
+                    if st.get("status") in {"running", "pending", "interrupted"}:
+                        st["status"] = "cancelled"
+                        st["updated_at"] = datetime.now(timezone.utc).isoformat()
+                        conn.execute("INSERT OR REPLACE INTO discovery_jobs VALUES (?, ?)", (job_id, json.dumps(st, ensure_ascii=False)))
+                        return True
         return False
 
     def enrich(self, job_id, background=True):
@@ -416,7 +601,7 @@ class BundesAPIDiscovery:
         row["email_source_pages"] = found.get("source_pages", [])
         return row
 
-    def _run(self, state, event):
+    def _run(self, state, event, owner_token=None):
         import time
         state["_started"] = time.perf_counter()
         state["_elapsed_base"] = state.get("metrics", {}).get("total_seconds", 0)
@@ -488,12 +673,25 @@ class BundesAPIDiscovery:
             if state["status"] == "failed":
                 log.exception("BA discovery %s failed; cursor retained", state["id"])
         finally:
-            self.local.connection = None
-            self._save(state)
-            if client and hasattr(client, "close"):
-                client.close()
-            with self.lock:
-                self.workers.pop(state["id"], None)
+            try:
+                self.local.connection = None
+                self._save(state)
+            except Exception:
+                log.exception("Failed saving final BundesAPI state for %s", state.get("id"))
+            finally:
+                try:
+                    if client and hasattr(client, "close"):
+                        client.close()
+                except Exception:
+                    log.exception("Failed closing BundesAPI client for %s", state.get("id"))
+                with self.lock:
+                    cur = self.workers.get(state["id"])
+                    if cur is not None and (
+                        owner_token is None
+                        or not isinstance(cur, dict)
+                        or cur.get("owner_token") == owner_token
+                    ):
+                        self.workers.pop(state["id"], None)
 
 
 bundesapi_discovery = BundesAPIDiscovery()

@@ -315,7 +315,7 @@ def build_catalog_cards(
 
         if matched_export:
             row_count = int(matched_export.get("row_count") or 0)
-            scraped = True
+            scraped = row_count > 0
             cards.append({
                 "catalog_id": entry["id"],
                 "order": entry["order"],
@@ -325,11 +325,11 @@ def build_catalog_cards(
                 "category": entry["category"],
                 "category_label": entry["category_label"],
                 "scraped": scraped,
-                "status": "scraped",
+                "status": "scraped" if scraped else "not_scraped",
                 "row_count": row_count,
-                "row_count_display": row_count,
-                "size_kb": matched_export.get("size_kb") or 0.0,
-                "modified_at": matched_export.get("modified_at") or "",
+                "row_count_display": row_count if scraped else "0",
+                "size_kb": (matched_export.get("size_kb") or 0.0) if scraped else 0.0,
+                "modified_at": (matched_export.get("modified_at") or "") if scraped else "",
                 "active_job": active_job,
                 **merge_fields,
             })

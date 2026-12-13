@@ -285,13 +285,21 @@ class SystemResourceMonitor:
         try:
             ba_mod = sys.modules.get("services.bundesapi_discovery")
             if ba_mod is not None:
+                ba_disc = getattr(ba_mod, "bundesapi_discovery", None)
+                if ba_disc is not None and hasattr(ba_disc, "_reap_stale_workers"):
+                    ba_disc._reap_stale_workers()
                 ba_workers = getattr(ba_mod, "_ACTIVE_WORKERS", None)
                 if isinstance(ba_workers, dict):
-                    total += sum(
-                        1
-                        for t in list(ba_workers.values())
-                        if t is not None and hasattr(t, "is_alive") and t.is_alive()
-                    )
+                    for entry in list(ba_workers.values()):
+                        if isinstance(entry, dict):
+                            t = entry.get("thread")
+                            if t is None or (hasattr(t, "is_alive") and t.is_alive()):
+                                total += 1
+                        elif entry is not None:
+                            if hasattr(entry, "is_alive") and entry.is_alive():
+                                total += 1
+                            elif hasattr(entry, "is_set") and not entry.is_set():
+                                total += 1
         except Exception:
             pass
 

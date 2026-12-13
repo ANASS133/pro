@@ -1,4 +1,4 @@
-﻿import os
+import os
 os.environ['DISABLE_CONDUCTOR_DAEMON'] = 'true'
 from unittest.mock import MagicMock, patch
 import pytest

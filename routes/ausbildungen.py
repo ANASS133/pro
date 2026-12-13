@@ -237,6 +237,72 @@ def ausbildungen_file_delete(filename: str):
         return jsonify({"success": False, "message": str(exc)}), 500
 
 
+@ausbildungen_bp.route("/api/ausbildungen/file/<filename>/clear", methods=["POST"])
+def ausbildungen_file_clear(filename: str):
+    """Clear a single profession's scraped dataset while preserving its Excel schema and catalog entry."""
+    from services.ausbildung_catalog import (
+        AUSBILDUNG_CATALOG,
+        build_catalog_cards,
+        export_profession_key,
+        get_catalog_entry_by_filename,
+        match_catalog_entry,
+    )
+    from services.excel_export_service import EXCEL_EXPORT_COLUMNS, _write_quality_workbook
+    import pandas as pd
+
+    data = request.get_json(silent=True) or {}
+    if data.get("confirm") is not True:
+        return jsonify({"success": False, "message": "User confirmation (confirm=true) is required to clear data."}), 400
+
+    clean_name = Path(str(filename or "")).name
+    if not clean_name or clean_name.lower().startswith("stellen_") or "_stellen_" in clean_name.lower():
+        return jsonify({"success": False, "message": "Only profession apprenticeship datasets can be cleared."}), 400
+
+    pkey = export_profession_key(clean_name)
+    catalog_entry = (
+        get_catalog_entry_by_filename(clean_name)
+        or match_catalog_entry(clean_name)
+        or (next((e for e in AUSBILDUNG_CATALOG if e["id"] == pkey), None) if pkey else None)
+    )
+    if not catalog_entry:
+        return jsonify({"success": False, "message": "Historical search runs or non-catalog files cannot be cleared here."}), 400
+
+    requested_catalog_id = str(data.get("catalog_id") or "").strip()
+    if requested_catalog_id and requested_catalog_id != catalog_entry["id"]:
+        return jsonify({"success": False, "message": "Profession mismatch: refusing to clear a different profession's dataset."}), 400
+
+    file_path = _resolve_auto_extraction_export_path(clean_name)
+    running_job = _get_running_ausbildungen_update_for_file(clean_name)
+    if running_job and running_job.get("is_running"):
+        return jsonify({"success": False, "message": "Cannot clear dataset while an update process is running."}), 400
+
+    try:
+        if file_path and file_path.exists():
+            empty_df = pd.DataFrame(columns=list(EXCEL_EXPORT_COLUMNS))
+            _write_quality_workbook(file_path, empty_df, sheet_name="Ausbildungsplätze")
+        _invalidate_export_files_cache()
+
+        export_files = _list_auto_extraction_export_files()
+        cards = build_catalog_cards(export_files, active_job_lookup=_get_running_ausbildungen_update_for_file)
+        updated_card = next((c for c in cards if c.get("catalog_id") == catalog_entry["id"]), None)
+        scraped_count = sum(1 for c in cards if c.get("scraped"))
+        total_leads = sum(int(c.get("row_count") or 0) for c in cards if c.get("scraped"))
+        return jsonify({
+            "success": True,
+            "message": f"Cleared scraped data for '{catalog_entry['title']}'.",
+            "card": updated_card,
+            "summary": {
+                "total_catalog": len(cards),
+                "scraped_count": scraped_count,
+                "not_scraped_count": len(cards) - scraped_count,
+                "total_leads": total_leads,
+            },
+        })
+    except Exception as exc:
+        logger.error("Error clearing dataset %s: %s", filename, exc)
+        return jsonify({"success": False, "message": str(exc)}), 500
+
+
 @ausbildungen_bp.route("/api/ausbildungen/merge", methods=["POST"])
 def ausbildungen_merge_files():
     data = request.get_json(silent=True) or {}

@@ -414,6 +414,27 @@
     color: #dc2626;
 }
 
+#ausbildungen-section .ab-btn-clear-data {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 7px;
+    border: 1px solid #fecaca;
+    background: #fef2f2;
+    color: #dc2626;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+#ausbildungen-section .ab-btn-clear-data:hover {
+    background: #fee2e2;
+    border-color: #fca5a5;
+    color: #b91c1c;
+}
+
 #ausbildungen-section .ab-card-body {
     display: flex;
     flex-direction: column;

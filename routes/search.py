@@ -255,7 +255,7 @@ def search():
     gmaps_depth = clamp_depth(request.form.get("gmaps_depth"), default=1)
     resume_checkpoint_id = request.form.get("resume_checkpoint_id", "").strip() or None
     linkedin_results_wanted = _parse_optional_linkedin_limit(request.form.get("linkedin_results_wanted"))
-    linkedin_fetch_description = request.form.get("linkedin_fetch_description", "true").lower() in ("true", "1", "yes", "on")
+    linkedin_fetch_description = request.form.get("linkedin_fetch_description", "false").lower() in ("true", "1", "yes", "on")
     linkedin_crawl_emails = request.form.get("linkedin_crawl_emails", "false").lower() in ("true", "1", "yes", "on")
 
     search_run_id = f"form_{uuid.uuid4().hex}"
@@ -352,7 +352,7 @@ def api_search():
     gmaps_depth = clamp_depth(request.args.get("gmaps_depth"), default=1)
     resume_checkpoint_id = request.args.get("resume_checkpoint_id", "").strip() or None
     linkedin_results_wanted = _parse_optional_linkedin_limit(request.args.get("linkedin_results_wanted"))
-    linkedin_fetch_description = request.args.get("linkedin_fetch_description", "true").lower() in ("true", "1", "yes", "on")
+    linkedin_fetch_description = request.args.get("linkedin_fetch_description", "false").lower() in ("true", "1", "yes", "on")
     linkedin_crawl_emails = request.args.get("linkedin_crawl_emails", "false").lower() in ("true", "1", "yes", "on")
     selection_args = _source_selection_args(request.args, search_run_id)
     cancel_ev = _register_cancel_event(search_run_id)
@@ -503,7 +503,7 @@ def api_search_stream():
     gmaps_depth = clamp_depth(request.args.get("gmaps_depth"), default=1)
     resume_checkpoint_id = request.args.get("resume_checkpoint_id", "").strip() or None
     linkedin_results_wanted = _parse_optional_linkedin_limit(request.args.get("linkedin_results_wanted"))
-    linkedin_fetch_description = request.args.get("linkedin_fetch_description", "true").lower() in ("true", "1", "yes", "on")
+    linkedin_fetch_description = request.args.get("linkedin_fetch_description", "false").lower() in ("true", "1", "yes", "on")
     linkedin_crawl_emails = request.args.get("linkedin_crawl_emails", "false").lower() in ("true", "1", "yes", "on")
     days = _published_since_to_days(published_since)
 

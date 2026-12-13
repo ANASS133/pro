@@ -74,7 +74,7 @@ def _fetch_combined_jobs(
     resume_checkpoint_id: Optional[str] = None,
     cancel_event: Optional[threading.Event] = None,
     linkedin_results_wanted: Optional[int] = None,
-    linkedin_fetch_description: bool = True,
+    linkedin_fetch_description: bool = False,
     linkedin_crawl_emails: bool = False,  # contact extraction runs separately (Auto-Extract)
     sources: Optional[List[str]] = None,
     source_settings: Optional[Dict[str, Any]] = None,

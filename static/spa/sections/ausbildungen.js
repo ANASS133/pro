@@ -670,8 +670,8 @@
                             <span class="ab-topic-pill">${escapeHtml(topicLabel)}</span>
                         </div>
                         ${isScraped ? `
-                            <button type="button" class="ab-icon-delete-btn" data-delete-btn title="Delete scraped data (resets to Not Scraped Yet)" aria-label="Delete scraped data">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                            <button type="button" class="ab-btn-card-action ab-btn-clear-data" data-clear-btn title="Clear scraped data (keeps Excel schema and resets to Not Scraped Yet)" aria-label="Clear Data">
+                                <span>Clear Data</span>
                             </button>
                         ` : ""}
                     </div>
@@ -810,8 +810,8 @@
                                     <button type="button" class="ab-btn-card-action ab-btn-linkedin" data-linkedin-scrape-btn ${isRunning ? "hidden" : ""} title="Discover LinkedIn vacancies">
                                         <span>LinkedIn</span>
                                     </button>
-                                    <button type="button" class="ab-icon-delete-btn" data-delete-btn title="Delete dataset">
-                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                                    <button type="button" class="ab-btn-card-action ab-btn-clear-data" data-clear-btn title="Clear Data">
+                                        <span>Clear Data</span>
                                     </button>
                                 ` : `
                                     <button type="button" class="ab-btn-card-action ab-btn-scrape-primary" data-scrape-search-btn ${isRunning ? "hidden" : ""}>
@@ -1513,30 +1513,45 @@
             });
         }
 
-        // Delete File
-        async function deleteFile(filename) {
-            const confirmed = window.confirm(`Are you sure you want to permanently delete "${filename}"?\n\nThis will free up disk space and remove incomplete scrape data.`);
+        // Clear Data (empties scraped dataset while keeping Excel schema & catalog card)
+        async function clearProfessionData(filename, catalogId, domainTitle) {
+            const label = domainTitle || filename;
+            const confirmed = window.confirm(
+                `Clear scraped data for "${label}"?\n\nThis will empty the scraped leads in "${filename}" while preserving its Excel schema and resetting the profession to "Not Scraped Yet". Other professions and historical search runs will not be affected.`
+            );
             if (!confirmed) return;
 
             try {
-                // Optimistically remove from selection and in-memory list, re-render immediately
                 if (selectedFiles.has(filename)) clearMergeSelection();
-                allFiles = allFiles.filter(f => f.filename !== filename);
+                const res = await fetchJson(`/api/ausbildungen/file/${encodeURIComponent(filename)}/clear`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ confirm: true, catalog_id: catalogId || "" }),
+                });
+                if (!res.success) {
+                    throw new Error(res.message || "Failed to clear dataset");
+                }
+                allFiles = allFiles.map(f => {
+                    if (f.filename === filename || (catalogId && f.catalog_id === catalogId)) {
+                        return res.card || {
+                            ...f,
+                            scraped: false,
+                            status: "not_scraped",
+                            row_count: 0,
+                            row_count_display: "0",
+                            size_kb: 0,
+                            modified_at: "",
+                        };
+                    }
+                    return f;
+                });
                 renderGrid();
                 window.dispatchEvent(new CustomEvent("ausbildungDatasetsChanged", {
                     detail: { files: allFiles, updatedAt: new Date().toISOString() }
                 }));
-
-                const res = await fetchJson(`/api/ausbildungen/file/${encodeURIComponent(filename)}/delete`, {
-                    method: "POST",
-                });
-                if (!res.success) {
-                    throw new Error(res.message || "Failed to delete dataset");
-                }
-                setStatus(`✓ Dataset "${filename}" deleted successfully.`, false);
-                await loadFiles();
+                setStatus(`✓ Cleared scraped data for "${label}".`, false);
             } catch (err) {
-                setStatus(`Error deleting dataset: ${err.message}`, true);
+                setStatus(`Error clearing dataset: ${err.message}`, true);
                 await loadFiles();
             }
         }
@@ -1719,10 +1734,12 @@
                 return;
             }
 
-            // Delete button
-            const deleteBtn = event.target.closest("[data-delete-btn]");
-            if (deleteBtn && filename) {
-                deleteFile(filename);
+            // Clear Data button
+            const clearBtn = event.target.closest("[data-clear-btn]");
+            if (clearBtn && filename) {
+                const catalogId = card ? String(card.dataset.catalogId || "") : "";
+                const domainTitle = card ? String(card.dataset.searchKeyword || "") : "";
+                clearProfessionData(filename, catalogId, domainTitle);
                 return;
             }
 

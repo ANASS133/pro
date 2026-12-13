@@ -868,15 +868,29 @@
             const sidebarMeta = document.getElementById("sidebar-job-meta");
             if (sidebarJob && sidebarTitle && sidebarPercent && sidebarFill && sidebarMeta) {
                 sidebarJob.hidden = false;
-                sidebarTitle.textContent = "Job search running";
+                if (data.failed || ui.searchFailed) {
+                    sidebarTitle.textContent = "Search failed";
+                } else if (pct >= 100 || ui.searchCompleted) {
+                    sidebarTitle.textContent = "Search complete";
+                } else {
+                    sidebarTitle.textContent = "Job search running";
+                }
                 sidebarPercent.textContent = `${pct}%`;
                 sidebarFill.style.width = `${pct}%`;
                 sidebarMeta.textContent = stage || `${found} Stellen gefunden`;
+            }
+            const dlBtn = document.getElementById("mon_download_search_btn");
+            if (dlBtn) {
+                const hasAnyResults = Boolean((ui.lastJobs && ui.lastJobs.length > 0) || (ui.bundesapiLiveRows && ui.bundesapiLiveRows.size > 0));
+                dlBtn.disabled = !hasAnyResults;
             }
         }
 
         function setLoading(ui, loading) {
             if (loading) {
+                ui.searchFailed = false;
+                ui.searchCompleted = false;
+                ui.searchStopped = false;
                 ui.searchBtn.disabled = true;
                 ui.searchBtn.classList.add("is-searching");
                 if (ui.resultsBox) {
@@ -970,23 +984,38 @@
                 const stopSearchBtn = document.getElementById("mon_stop_search_btn");
                 if (stopSearchBtn) {
                     stopSearchBtn.style.display = "none";
-                    stopSearchBtn.disabled = false;
+                    stopSearchBtn.disabled = true;
                     stopSearchBtn.textContent = "Stop & download";
+                }
+                const dlSearchBtn = document.getElementById("mon_download_search_btn");
+                if (dlSearchBtn) {
+                    const hasAnyResults = Boolean((ui.lastJobs && ui.lastJobs.length > 0) || (ui.bundesapiLiveRows && ui.bundesapiLiveRows.size > 0));
+                    dlSearchBtn.disabled = !hasAnyResults;
                 }
                 stopExecutionTimer();
 
                 const titleEl = document.getElementById("search_progress_title_1");
-                if (titleEl) titleEl.textContent = ui.searchStopped ? "Search Stopped — Partial Results" : "Search Pipeline Complete";
+                if (titleEl) {
+                    if (ui.searchFailed) titleEl.textContent = "Search Failed";
+                    else if (ui.searchStopped) titleEl.textContent = "Search Stopped — Partial Results";
+                    else titleEl.textContent = "Search Pipeline Complete";
+                }
                 const activeTag = document.getElementById("mon_worker_active");
-                if (activeTag) activeTag.textContent = "Worker: Done";
+                if (activeTag) activeTag.textContent = ui.searchFailed ? "Worker: Failed" : "Worker: Done";
 
                 // Keep dashboard visible! Do NOT auto-hide after 3.5s so user can inspect metrics.
 
                 const sidebarJob = document.getElementById("sidebar-live-job");
+                const sidebarTitle = document.getElementById("sidebar-job-title");
                 if (sidebarJob) {
-                    setTimeout(() => {
+                    if (ui.searchFailed) {
                         sidebarJob.hidden = true;
-                    }, 4000);
+                    } else {
+                        if (sidebarTitle) sidebarTitle.textContent = ui.searchStopped ? "Search stopped" : "Search complete";
+                        setTimeout(() => {
+                            sidebarJob.hidden = true;
+                        }, 4000);
+                    }
                 }
             }
             showUnconfirmedBackendProgress();
@@ -1259,6 +1288,37 @@
             if (ui.generateCoverLettersBtn) ui.generateCoverLettersBtn.style.display = "none";
             ui.errorEl.textContent = message || "Search failed.";
             ui.errorEl.style.display = "block";
+            if (String(message || "").toLowerCase().includes("another bundesapi job is running")) {
+                fetch("/api/bundesapi/jobs/active", { cache: "no-store" })
+                    .then(r => r.ok ? r.json() : null)
+                    .then(data => {
+                        const blocker = data && data.active_job;
+                        if (!blocker || !blocker.id) return;
+                        const detailWrap = document.createElement("div");
+                        detailWrap.style.marginTop = "8px";
+                        detailWrap.style.fontSize = "12px";
+                        detailWrap.textContent = `Blocking Job: ${blocker.id} • Profession: ${blocker.profession || "N/A"} • Status: ${blocker.status || "running"} • Started: ${blocker.started_at || "N/A"} `;
+                        const cancelBtn = document.createElement("button");
+                        cancelBtn.type = "button";
+                        cancelBtn.className = "btn btn-sm";
+                        cancelBtn.style.marginLeft = "8px";
+                        cancelBtn.textContent = "Cancel Blocking Job";
+                        cancelBtn.addEventListener("click", async () => {
+                            cancelBtn.disabled = true;
+                            cancelBtn.textContent = "Cancelling...";
+                            try {
+                                await fetch(`/api/bundesapi/jobs/${encodeURIComponent(blocker.id)}/cancel`, { method: "POST" });
+                                detailWrap.textContent = `Cancellation requested for ${blocker.id}. You can start a new search now.`;
+                            } catch (_) {
+                                cancelBtn.disabled = false;
+                                cancelBtn.textContent = "Cancel Blocking Job";
+                            }
+                        });
+                        detailWrap.appendChild(cancelBtn);
+                        ui.errorEl.appendChild(detailWrap);
+                    })
+                    .catch(() => {});
+            }
         }
 
         function renderWorkers(container, workers, isRunning) {
@@ -2967,6 +3027,8 @@
                                 ui.currentSearchRunId = data.search_run_id;
                             }
                             searchCompleted = true;
+                            ui.searchCompleted = true;
+                            ui.searchFailed = false;
                             setSearchProgress(ui, {
                                 percent: 100,
                                 stage: `Fertig: ${data.total || 0} Stellen gefunden!`,
@@ -3003,6 +3065,7 @@
             } catch (streamError) {
                 if (ui.searchGeneration !== currentGen) return;
                 if (!searchCompleted && streamError && streamError.fatal) {
+                    ui.searchFailed = true;
                     logToConsole(ui, streamError.message, "error", "stream");
                     showError(ui, streamError.message || "Suche fehlgeschlagen");
                 } else if (!searchCompleted) {
@@ -3033,6 +3096,8 @@
                             ui.currentSearchRunId = data.search_run_id;
                         }
                         searchCompleted = true;
+                        ui.searchCompleted = true;
+                        ui.searchFailed = false;
                         setSearchProgress(ui, {
                             percent: 100,
                             stage: `Fertig: ${data.total || 0} Stellen gefunden!`,
@@ -3043,6 +3108,7 @@
                     } catch (fallbackError) {
                         clearInterval(simInterval);
                         if (ui.searchGeneration === currentGen) {
+                            ui.searchFailed = true;
                             showError(ui, fallbackError.message || "Suche fehlgeschlagen");
                         }
                     }

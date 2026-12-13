@@ -5,7 +5,7 @@ from flask import Blueprint, current_app, jsonify, request, send_file
 
 from services.ausbildung_catalog import AUSBILDUNG_CATALOG
 from services.bundesapi_client import BundesAPIError, authorization_status
-from services.bundesapi_discovery import bundesapi_discovery
+from services.bundesapi_discovery import BundesAPILockError, bundesapi_discovery
 from services import bundesapi_settings
 
 bundesapi_bp = Blueprint("bundesapi", __name__, url_prefix="/api/bundesapi")
@@ -16,8 +16,14 @@ def status():
     status = authorization_status()
     technical = status["settings"]
     return jsonify(success=True, **status, categories=AUSBILDUNG_CATALOG,
+                   active_job=bundesapi_discovery.active_job(),
                    defaults={"start_from": "2027-01-01", "location": "", "page_size": technical["page_size"],
                              "max_pages": technical["max_pages"], "max_results": technical["default_max_results"]})
+
+
+@bundesapi_bp.get("/jobs/active")
+def active_job():
+    return jsonify(success=True, active_job=bundesapi_discovery.active_job())
 
 
 @bundesapi_bp.get("/settings")
@@ -58,6 +64,8 @@ def create():
     try:
         job = bundesapi_discovery.create(body)
         return jsonify(success=True, job=job), 202
+    except BundesAPILockError as exc:
+        return jsonify(success=False, message=str(exc), blocking_job=exc.blocking_job), 409
     except (ValueError, TypeError) as exc:
         return jsonify(success=False, message=str(exc)), 400
     except BundesAPIError as exc:

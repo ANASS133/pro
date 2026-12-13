@@ -125,3 +125,62 @@ def test_benchmark_current_vs_crawl4ai_on_20_company_sites():
     assert cur_ausb == 15
     assert c4_emails == 20
     assert c4_ausb == 20
+
+
+def test_shared_browser_reuse_and_ram_limit_and_http_first():
+    from scraper.crawl4ai_adapter import (
+        SharedCrawl4AIManager,
+        fetch_page_http_first,
+        looks_js_dependent_html,
+    )
+
+    # 1. JS shell detection
+    assert looks_js_dependent_html("<html><body><div id='root'></div></body></html>") is True
+    assert looks_js_dependent_html("<html><body>" + ("<p>Content</p>" * 40) + "</body></html>") is False
+
+    # 2. HTTP-first skips Crawl4AI when HTTP returns full HTML
+    with patch("scraper.crawl4ai_adapter.fetch_page_with_crawl4ai") as mock_c4:
+        full_html = "<html><body>" + ("<p>Hotel Info</p>" * 40) + "</body></html>"
+        out = fetch_page_http_first("https://static.test", lambda _u: full_html)
+    assert out == full_html
+    mock_c4.assert_not_called()
+
+    # 3. Shared browser reuse & RAM limit enforcement
+    mgr = SharedCrawl4AIManager()
+    launches = {"n": 0}
+
+    class _ReuseCrawler:
+        async def __aenter__(self):
+            launches["n"] += 1
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def arun(self, url: str):
+            return SimpleNamespace(success=True, html=f"<html><body>{url}</body></html>")
+
+    fake_mod = ModuleType("crawl4ai")
+    fake_mod.AsyncWebCrawler = _ReuseCrawler
+
+    try:
+        with patch.dict(sys.modules, {"crawl4ai": fake_mod}), patch(
+            "scraper.crawl4ai_adapter.get_process_tree_rss_mb", return_value=200.0
+        ), patch.object(config, "CRAWLER_MAX_RAM_MB", 1024), patch.object(
+            config, "CRAWLER_RECYCLE_AFTER_PAGES", 5
+        ):
+            r1 = mgr.fetch("https://a.test")
+            r2 = mgr.fetch("https://b.test")
+            assert "a.test" in r1 and "b.test" in r2
+            assert launches["n"] == 1  # Browser reused across requests!
+            assert mgr.stats()["pages_fetched"] == 2
+
+        # Exceeding RAM limit refuses launch and returns None
+        with patch.dict(sys.modules, {"crawl4ai": fake_mod}), patch(
+            "scraper.crawl4ai_adapter.get_process_tree_rss_mb", return_value=2048.0
+        ), patch.object(config, "CRAWLER_MAX_RAM_MB", 1024):
+            r3 = mgr.fetch("https://c.test")
+            assert r3 is None
+            assert mgr.stats()["recycles"] >= 1
+    finally:
+        mgr.close()

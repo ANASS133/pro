@@ -158,6 +158,7 @@ def api_inline_start_auto_extraction():
         _run_auto_extraction_job,
         args=(job_id,),
         thread_cls=threading.Thread,
+        dedup_key=f"auto:{job_id}",
     )
 
     return jsonify(
@@ -344,6 +345,7 @@ def api_inline_continue_auto_job(job_id: str):
         _run_auto_extraction_job,
         args=(job_id,),
         thread_cls=threading.Thread,
+        dedup_key=f"auto:{job_id}",
     )
     if isinstance(handle, threading.Thread):
         with auto_extraction_threads_lock:

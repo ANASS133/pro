@@ -29,8 +29,10 @@ PDF_RENDERER = os.getenv("PDF_RENDERER", "auto").strip().lower()
 HUEY_ENABLED = os.getenv("HUEY_ENABLED", "false").lower() in ("true", "1", "yes")
 HUEY_IMMEDIATE = os.getenv("HUEY_IMMEDIATE", "false").lower() in ("true", "1", "yes")
 
-# Company Website Crawler Backend ('current' or 'crawl4ai')
+# Company Website Crawler Backend ('current', 'http_first_fallback', or 'crawl4ai')
 CRAWLER_BACKEND = os.getenv("CRAWLER_BACKEND", "current").strip().lower()
+CRAWLER_MAX_RAM_MB = int(os.getenv("CRAWLER_MAX_RAM_MB", "1024"))
+CRAWLER_RECYCLE_AFTER_PAGES = int(os.getenv("CRAWLER_RECYCLE_AFTER_PAGES", "25"))
 
 # CV Parser Backend ('current' or 'docling')
 CV_PARSER_BACKEND = os.getenv("CV_PARSER_BACKEND", "current").strip().lower()
@@ -64,6 +66,7 @@ FIREBASE_CONFIG = {
 
 # Runtime & Data Directories
 DATA_DIR = BASE_DIR / "data"
+HUEY_DB_PATH = os.getenv("HUEY_DB_PATH", str(DATA_DIR / "huey_tasks.db")).strip()
 PROGRESS_DIR = DATA_DIR / "progress"
 DOWNLOAD_EXPORT_DIR = DATA_DIR / "exports"
 PARALLEL_EXPORT_DIR = DATA_DIR / "parallel_exports"

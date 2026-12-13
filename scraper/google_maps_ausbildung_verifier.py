@@ -153,15 +153,7 @@ class GoogleMapsAusbildungVerifier:
             max_pages=max_pages,
         )
 
-    def _fetch_page(self, url: str) -> Optional[str]:
-        if not url or not url.startswith("http"):
-            return None
-        from scraper.crawl4ai_adapter import fetch_page_with_crawl4ai, resolve_crawler_backend
-
-        if resolve_crawler_backend() == "crawl4ai":
-            rendered = fetch_page_with_crawl4ai(url, timeout=float(self.timeout))
-            if rendered:
-                return rendered
+    def _http_get_page(self, url: str) -> Optional[str]:
         try:
             timeout_val = (min(3.5, float(self.timeout)), float(self.timeout))
             resp = self.session.get(url, timeout=timeout_val, allow_redirects=True)
@@ -171,6 +163,24 @@ class GoogleMapsAusbildungVerifier:
         except Exception as exc:
             logger.debug("Failed fetching %s: %s", url, exc)
         return None
+
+    def _fetch_page(self, url: str) -> Optional[str]:
+        if not url or not url.startswith("http"):
+            return None
+        from scraper.crawl4ai_adapter import (
+            fetch_page_http_first,
+            fetch_page_with_crawl4ai,
+            resolve_crawler_backend,
+        )
+
+        backend = resolve_crawler_backend()
+        if backend == "http_first_fallback":
+            return fetch_page_http_first(url, self._http_get_page, timeout=float(self.timeout))
+        if backend == "crawl4ai":
+            rendered = fetch_page_with_crawl4ai(url, timeout=float(self.timeout))
+            if rendered:
+                return rendered
+        return self._http_get_page(url)
 
     def discover_career_links(self, base_url: str, html: str) -> List[str]:
         """Discovers career, job, and Ausbildung subpages from HTML and common subpaths."""

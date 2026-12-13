@@ -5,8 +5,8 @@ This file is the primary entry point for AI coding agents working in this reposi
 ## Quick Orientation
 
 - **Entry point:** `app.py` (265 lines) — `create_app()`, Blueprint registration, startup recovery, compatibility re-exports.
-- **Configuration:** `config.py` — environment variables (`.env`), directory paths (`DATA_DIR`, `PROGRESS_DIR`, etc.), API keys, and runtime flags.
-- **HTTP Routes:** `routes/` — 22 Flask Blueprints registered in `routes/__init__.py` (299 non-static URL rules).
+- **Configuration:** `config.py` — environment variables (`.env`), directory paths (`DATA_DIR`, `PROGRESS_DIR`, etc.), API keys, and runtime flags (`TEST_BLOCK_NETWORK`, `FUZZY_EMPLOYER_DEDUP_ENABLED`, `EMAIL_VERIFICATION_ENABLED`, `PDF_RENDERER`, `HUEY_ENABLED`, `CRAWLER_BACKEND`, `CV_PARSER_BACKEND`).
+- **HTTP Routes:** `routes/` — 22 Flask Blueprints registered in `routes/__init__.py` (300 non-static URL rules).
 - **Business Logic & Workers:** `services/` — domain logic, background job runners, SQLite/JSON stores, Excel export, AI providers, and validation.
 - **Scraping Engines:** `scraper/` — portal scrapers, `WorkingEmailExtractor`, `ApplicationFormDiscovery`, `GoogleMapsAusbildungVerifier`, `SearchFilterEngine`, CAPTCHA solvers, and rate limiters.
 - **PDF Engine:** `pdf_generator/` — ReportLab / HTML-to-PDF rendering and DIN 5008 / background templates.

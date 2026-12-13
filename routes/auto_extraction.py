@@ -13,6 +13,7 @@ from flask import Blueprint, jsonify, redirect, render_template, request, send_f
 
 from config import CAPTCHA_APIKEY, CAPTCHA_USERID
 from scraper.application_form_discovery import normalize_job_opportunity_row
+from services.task_queue import dispatch_background_task, task_auto_extraction
 
 from services.auto_extraction_worker import (
     _app_override,
@@ -152,8 +153,12 @@ def api_inline_start_auto_extraction():
         search_cache["published_since"] = published_since
         _save_search_cache_to_disk(jobs, keyword, location, published_since)
 
-    thread = threading.Thread(target=_run_auto_extraction_job, args=(job_id,), daemon=True)
-    thread.start()
+    dispatch_background_task(
+        task_auto_extraction,
+        _run_auto_extraction_job,
+        args=(job_id,),
+        thread_cls=threading.Thread,
+    )
 
     return jsonify(
         {
@@ -334,10 +339,15 @@ def api_inline_continue_auto_job(job_id: str):
         if prev_thread.is_alive():
             return jsonify({"success": False, "message": "Vorheriger Lauf wird noch beendet, bitte kurz warten"}), 409
 
-    t = threading.Thread(target=_run_auto_extraction_job, args=(job_id,), daemon=True)
-    with auto_extraction_threads_lock:
-        auto_extraction_threads[job_id] = t
-    t.start()
+    handle = dispatch_background_task(
+        task_auto_extraction,
+        _run_auto_extraction_job,
+        args=(job_id,),
+        thread_cls=threading.Thread,
+    )
+    if isinstance(handle, threading.Thread):
+        with auto_extraction_threads_lock:
+            auto_extraction_threads[job_id] = handle
     logger.info("[AutoJob %s] Worker thread started for resumption.", job_id[:8])
 
     return jsonify({"success": True, "message": "Fortsetzen angefordert"})

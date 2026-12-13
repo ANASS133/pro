@@ -12,6 +12,9 @@ import threading
 from flask import Blueprint, jsonify, request, send_file
 import pandas as pd
 
+import config
+from services.task_queue import dispatch_background_task, task_google_maps
+
 from services.excel_export_service import (
     GOOGLE_MAPS_EXPORT_DIR,
     _build_download_filename,
@@ -76,8 +79,10 @@ def api_google_maps_discover():
         depth=depth,
         extract_emails=extract_emails,
     )
-    thread = threading.Thread(target=_run_google_maps_discovery, args=(job_id,), daemon=True)
-    thread.start()
+    if bool(getattr(config, "HUEY_ENABLED", False)):
+        dispatch_background_task(task_google_maps, _run_google_maps_discovery, args=("discovery", job_id))
+    else:
+        dispatch_background_task(None, _run_google_maps_discovery, args=(job_id,), thread_cls=threading.Thread)
 
     return jsonify({
         "success": True,
@@ -125,8 +130,10 @@ def api_google_maps_start():
         depth=depth,
         extract_emails=extract_emails,
     )
-    thread = threading.Thread(target=_run_google_maps_job, args=(job_id,), daemon=True)
-    thread.start()
+    if bool(getattr(config, "HUEY_ENABLED", False)):
+        dispatch_background_task(task_google_maps, _run_google_maps_job, args=("scrape", job_id))
+    else:
+        dispatch_background_task(None, _run_google_maps_job, args=(job_id,), thread_cls=threading.Thread)
 
     return jsonify({
         "success": True,
@@ -170,8 +177,10 @@ def api_google_maps_extract(job_id: str):
     if total == 0:
         return jsonify({"success": False, "message": "Keine Businesses zum Verarbeiten gefunden"}), 400
 
-    thread = threading.Thread(target=_run_google_maps_extraction, args=(job_id,), daemon=True)
-    thread.start()
+    if bool(getattr(config, "HUEY_ENABLED", False)):
+        dispatch_background_task(task_google_maps, _run_google_maps_extraction, args=("extraction", job_id))
+    else:
+        dispatch_background_task(None, _run_google_maps_extraction, args=(job_id,), thread_cls=threading.Thread)
 
     return jsonify({
         "success": True,

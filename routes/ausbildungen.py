@@ -12,6 +12,8 @@ from typing import Dict, List
 
 from flask import Blueprint, jsonify, request, send_file
 
+from services.task_queue import dispatch_background_task, task_ausbildungen_update
+
 from services.ausbildungen_worker import (
     _create_ausbildungen_update_job,
     _get_running_ausbildungen_update_for_file as _default_get_running_ausbildungen_update,
@@ -127,12 +129,12 @@ def start_ausbildungen_update():
     except Exception as exc:
         return jsonify({"success": False, "message": str(exc)}), 500
 
-    thread = threading.Thread(
-        target=_run_ausbildungen_update_job,
+    dispatch_background_task(
+        task_ausbildungen_update,
+        _run_ausbildungen_update_job,
         args=(str(payload.get("job_id") or ""),),
-        daemon=True,
+        thread_cls=threading.Thread,
     )
-    thread.start()
 
     return jsonify(
         {

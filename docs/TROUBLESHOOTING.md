@@ -30,3 +30,8 @@
 ## WeasyPrint PDF Renderer on Windows
 - Controlled by `PDF_RENDERER=auto|weasyprint|selenium` in `config.py`.
 - If `import weasyprint` fails with `OSError: cannot load library 'libgobject-2.0-0'`, install the GTK3/Pango Windows runtime (or MSYS2 `mingw-w64-x86_64-pango` added to `PATH`), or set `PDF_RENDERER=selenium`. In `auto` mode, JobScout automatically falls back to Selenium/Chrome.
+
+## Huey Background Task Queue
+- If `HUEY_ENABLED=true` and jobs stay queued without progressing, start the Huey consumer on Windows with:
+  `.\.venv\Scripts\python.exe -m huey.bin.huey_consumer services.task_queue.huey`
+- For tests or single-process debugging, set `HUEY_IMMEDIATE=true` or `HUEY_ENABLED=false`.

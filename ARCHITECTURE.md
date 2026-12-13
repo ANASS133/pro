@@ -47,7 +47,11 @@ Storage (data/*.db, data/*.json, data/progress/, data/auto_extraction_exports/)
 
 ## Background Worker Model
 
-Long-running operations (Auto-Extract Contacts, Multi-Portal Search, Google Maps Discovery, Ausbildungen Updater, Bulk Email Sending, LinkedIn JobSpy, BundesAPI Discovery) run in daemon threads managed by worker modules in `services/`:
+Long-running operations (Auto-Extract Contacts, Google Maps Discovery, Ausbildungen Updater, Bulk Email Sending) can be dispatched either via daemon threads (`HUEY_ENABLED=false`, default) or the SQLite-backed Huey task queue (`services/task_queue.py`, `HUEY_ENABLED=true`, persisted in `data/huey_tasks.db`).
+- **Remaining in-process threads (not migrated to Huey):**
+  - `routes/search.py` (`/api/search/stream`): uses an in-memory `queue.Queue` to stream live SSE events directly to the HTTP response generator.
+  - `routes/jobs.py` (`/api/scraper/batch/*`): captures in-memory `ParallelDomainEngine` and `app.extensions` closures.
+  - `routes/parallel_scrape.py`: uses in-memory `parallel_scrape_jobs` without cross-process disk resume.
 - State is tracked in thread-safe in-memory dicts protected by `threading.Lock` / `RLock` and persisted to disk (`data/progress/*.json` or SQLite).
 - Frontend polls `/status/<job_id>` or subscribes to SSE streams (`/api/search/stream`, `/api/jobs/<id>/stream`, `/api/whatsapp/stream`).
 - Cooperative cancellation and pause/resume use `threading.Event` and persisted job flags (`stop_requested`, `paused`, `continue_requested`).

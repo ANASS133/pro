@@ -38,6 +38,13 @@ JobScout supports WeasyPrint as an alternative to headless Chrome/Selenium for H
 - Install optional Python dependency: `.\.venv\Scripts\python.exe -m pip install -r requirements-optional.txt`
 - **Windows requirement:** WeasyPrint requires Pango/GTK3 native libraries (e.g. via MSYS2 `mingw-w64-x86_64-pango` or the GTK3-for-Windows runtime on `PATH`). When GTK3/Pango is absent, `PDF_RENDERER=auto` (and even `weasyprint`) falls back cleanly to Selenium/Chrome. ReportLab overlay rendering is unchanged.
 
+### Optional: Huey Background Worker (SQLite Queue)
+To persist background jobs (Auto-Extract Contacts, Bulk Email, Ausbildungen Update, Google Maps) across app restarts without Redis, set `HUEY_ENABLED=true` in `.env` and run the Huey consumer in a second terminal (works on Windows):
+```powershell
+.\.venv\Scripts\python.exe -m huey.bin.huey_consumer services.task_queue.huey
+```
+When `HUEY_ENABLED=false` (default), jobs run in daemon `threading.Thread`s inside `app.py`. Set `HUEY_IMMEDIATE=true` in tests for synchronous execution.
+
 ## Documentation Index
 
 - [AGENTS.md](AGENTS.md) — Rules, conventions, and entry points for AI coding agents

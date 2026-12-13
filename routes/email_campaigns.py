@@ -19,6 +19,7 @@ from services.app_helpers import (
     _render_email_template_with_row,
 )
 from services.email_verification import verify_emails_batch
+from services.task_queue import dispatch_background_task, task_bulk_email_send
 from services.bulk_email_worker import (
     _build_batch_pdf_index,
     _build_bulk_payload_from_request,
@@ -269,8 +270,12 @@ def start_bulk_email_job():
             pause_requested=False,
             paused=False,
         )
-        thread = threading.Thread(target=_run_async_bulk_send_job, args=(job_id, payload), daemon=True)
-        thread.start()
+        dispatch_background_task(
+            task_bulk_email_send,
+            _run_async_bulk_send_job,
+            args=(job_id, payload),
+            thread_cls=threading.Thread,
+        )
         return jsonify({"success": True, "job_id": job_id})
     except ValueError as exc:
         return jsonify({"success": False, "message": str(exc)}), 400

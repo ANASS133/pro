@@ -243,9 +243,9 @@ class TestAzubiyoExtraction(unittest.TestCase):
         row_a = df[df["company"] == "Company A"].iloc[0]
         row_b = df[df["company"] == "Company B"].iloc[0]
 
-        # Job A has email -> form/direct application url columns MUST be empty
+        # Job A has email -> direct_application_url is preserved as a distinct field
         self.assertEqual(row_a["email"], "bewerbung@comp-a.de")
-        self.assertEqual(row_a["direct_application_url"], "")
+        self.assertEqual(row_a["direct_application_url"], "https://comp-a.de/apply")
         self.assertEqual(row_a["form_link"], "")
 
         # Job B has form -> email is empty, direct application url is present

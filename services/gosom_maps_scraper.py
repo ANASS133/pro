@@ -1,7 +1,7 @@
 """
 JobScout — gosom/google-maps-scraper Integration Adapter
 =========================================================
-Sole company discovery engine replacing OpenStreetMap / Overpass.
+Sole company discovery engine for Google Maps.
 Invokes the official pre-built Windows executable (`tools/gmaps-scraper/google-maps-scraper.exe`)
 with:
 - Optimized German Google Maps search queries for all 48 Ausbildung professions

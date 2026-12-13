@@ -112,15 +112,21 @@ def test_whatsapp_configured_path_posts_to_meta(store):
     assert post.call_args.args[0].endswith('/test-number/messages')
     assert post.call_args.kwargs['json']['text']['body'] == 'audit'
 
-def test_worker_executes_due_search_and_inbox(store):
+def test_worker_executes_due_search_and_inbox(store, tmp_path):
+    store.set_setting('enabled', 'true')
+    store.set_setting('auto_daily_search', 'true')
+    store.set_setting('auto_email_monitoring', 'true')
     runner = MagicMock()
     runner.run_daily_search_for_client.return_value = {'new_matches_count': 0}
     monitor = MagicMock()
     monitor.check_inbox.return_value = {'status': 'success', 'processed_count': 0}
     engine = ConductorEngine(store=store, search_runner=runner, email_monitor=monitor)
+    doc_dir = tmp_path / 'candidate' / 'documents'
+    doc_dir.mkdir(parents=True, exist_ok=True)
+    (doc_dir / 'Lebenslauf.pdf').write_bytes(b'%PDF-1.4\n%%EOF\n')
     def finish():
         engine._stop_event.set()
-    with patch('services.conductor_engine.client_manager.list_clients', return_value=[{'id': 'candidate'}]), patch.object(engine, '_retry_failed_tasks', side_effect=finish):
+    with patch('services.conductor_engine.client_manager.clients_dir', tmp_path), patch('services.conductor_engine.client_manager.get_client', return_value={'id': 'candidate', 'package': {'payment_verified': True, 'total_limit': 500}}), patch('services.conductor_engine.client_manager.list_clients', return_value=[{'id': 'candidate'}]), patch.object(engine, '_retry_failed_tasks', side_effect=finish):
         engine._worker_loop()
     runner.run_daily_search_for_client.assert_called_once()
     monitor.check_inbox.assert_called_once()

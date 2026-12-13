@@ -83,6 +83,7 @@ class TestParallelPortalMonitoring(unittest.TestCase):
         self.assertNotIn("SECRET123", all_text)
 
     @patch.dict(os.environ, {"PORTAL_SOFT_TIMEOUT_SECONDS": "10", "PORTAL_TIMEOUT_SECONDS": "16"})
+    @patch("services.linkedin_jobspy_scraper.LinkedInJobSpyScraper.fetch_jobs", return_value=[])
     @patch("scraper.ihk_scraper.IhkScraper.fetch_jobs", side_effect=_slow(40, []))
     @patch("scraper.aubi_plus_scraper.AubiPlusScraper.fetch_jobs", return_value=[])
     @patch("scraper.azubiyo_scraper.AzubiyoScraper.fetch_jobs", return_value=[])
@@ -99,8 +100,15 @@ class TestParallelPortalMonitoring(unittest.TestCase):
         self.assertEqual(final["portals"]["ihk"]["state"], "timeout")
         self.assertEqual(final["portals"]["arbeitsagentur"]["state"], "completed")
         self.assertTrue(any(e["status"] == "heartbeat" for e in events))
+        self.assertTrue(final["portals"]["ihk"]["slow"])
         logs = [l for e in events for l in e.get("new_logs") or []]
-        self.assertTrue(any(l["level"] == "warning" and "slow" in l["message"].lower() for l in logs))
+        self.assertTrue(
+            any(
+                l["level"] == "warning"
+                and ("slow" in l["message"].lower() or "waiting on upstream" in l["message"].lower())
+                for l in logs
+            )
+        )
         self.assertGreaterEqual(len(jobs), 1)
 
 

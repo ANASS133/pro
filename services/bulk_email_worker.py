@@ -33,6 +33,7 @@ from services.app_helpers import (
     _parse_uploaded_attachments,
     _parse_uploaded_pdf_attachment,
     _render_email_template_with_row,
+    _sanitize_pdf_name,
 )
 from services.pdf_session_store import (
     PDF_GENERATOR_OUTPUT_DIR,
@@ -42,7 +43,13 @@ from services.pdf_session_store import (
 
 logger = logging.getLogger(__name__)
 
+EMAIL_CAMPAIGN_STORE_VERSION = 1
+EMAIL_CAMPAIGN_STORE_FILE = Path("data") / "email_campaigns.json"
 EMAIL_CAMPAIGN_ASSET_DIR = Path("data") / "email_campaign_assets"
+
+
+def _empty_email_campaign_store() -> Dict:
+    return {"version": EMAIL_CAMPAIGN_STORE_VERSION, "campaigns": []}
 EMAIL_CAMPAIGN_ASSET_DIR.mkdir(parents=True, exist_ok=True)
 ONE_DOCUMENT_ACTIONS = {"replace", "add"}
 PDF_INVALID_FILENAME_CHARS_PATTERN = re.compile(r"[<>:\"/\\|?*\x00-\x1f]")
@@ -784,6 +791,14 @@ def _coerce_positive_int(value) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _coerce_nonnegative_float(value, default: float = 0.0) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return parsed if parsed >= 0 else float(default)
 
 
 def _load_email_sender_class():

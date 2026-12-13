@@ -290,6 +290,9 @@ def fuzzy_company_similarity(name_a: str, name_b: str) -> float:
         return 0.0
     if na == nb:
         return 100.0
+    # Never fuzzy-match companies with differing branch/entity numbers (e.g. "Hotel 5" vs "Hotel 8")
+    if re.findall(r"\d+", na) != re.findall(r"\d+", nb):
+        return 0.0
     if _rapidfuzz_fuzz is not None:
         return float(_rapidfuzz_fuzz.token_sort_ratio(na, nb))
     return round(SequenceMatcher(None, na, nb).ratio() * 100.0, 2)

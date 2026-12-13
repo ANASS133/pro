@@ -170,11 +170,12 @@ class TestArch10AusbildungDatasetsSearchIntegration(unittest.TestCase):
         app.config["TESTING"] = True
         self.client = app.test_client()
 
+    @patch("routes.search._save_auto_extraction_export_records")
+    @patch("routes.search._fetch_combined_jobs")
     @patch("app._save_auto_extraction_export_records")
     @patch("app._fetch_combined_jobs")
-    def test_search_ausbildung_mode_auto_saves_dataset(self, mock_fetch, mock_save_export):
-        # Mock search pipeline returning valid Ausbildung results
-        mock_fetch.return_value = (
+    def test_search_ausbildung_mode_auto_saves_dataset(self, mock_fetch, mock_save_export, mock_route_fetch, mock_route_save):
+        dataset = (
             [
                 {
                     "title": "Ausbildung zum Kaufmann für Büromanagement",
@@ -186,6 +187,8 @@ class TestArch10AusbildungDatasetsSearchIntegration(unittest.TestCase):
             ],
             {"total": 1, "sources": ["ausbildung_de"]}
         )
+        mock_fetch.return_value = dataset
+        mock_route_fetch.return_value = dataset
 
         resp = self.client.get(
             "/api/search?keyword=Ausbildung+als+Kaufmann+fuer+Bueromanagement&location=Koeln&mode=ausbildung"
@@ -194,8 +197,8 @@ class TestArch10AusbildungDatasetsSearchIntegration(unittest.TestCase):
         data = resp.get_json()
         self.assertEqual(data.get("status"), "success")
         # Verify that auto-saving to Ausbildung dataset was triggered
-        self.assertTrue(mock_save_export.called)
-        args, kwargs = mock_save_export.call_args
+        self.assertTrue(mock_route_save.called or mock_save_export.called)
+        args, kwargs = (mock_route_save.call_args if mock_route_save.called else mock_save_export.call_args)
         self.assertIn("kaufmann", str(args[1]).lower())
 
 

@@ -131,8 +131,8 @@ class AubiPlusScraperTestCase(unittest.TestCase):
 
         # Verify calls: first with 'Berlin', second nationwide ''
         self.assertEqual(mock_fetch_pages.call_count, 2)
-        mock_fetch_pages.assert_any_call("Fachinformatiker", "Berlin", 10)
-        mock_fetch_pages.assert_any_call("Fachinformatiker", "", 10)
+        mock_fetch_pages.assert_any_call("Fachinformatiker", "Berlin", 10, progress_callback=None, should_stop=None)
+        mock_fetch_pages.assert_any_call("Fachinformatiker", "", 10, progress_callback=None, should_stop=None)
 
     @patch.object(AubiPlusScraper, "_fetch_pages")
     def test_muenchen_results_only(self, mock_fetch_pages):
@@ -200,17 +200,17 @@ class AubiPlusScraperTestCase(unittest.TestCase):
 
         # 1. Strip 'Ausbildung als'
         self.scraper.fetch_jobs(keyword="Ausbildung als Bauingenieurwesen", location="Berlin", max_jobs=10)
-        mock_fetch_pages.assert_called_with("Bauingenieurwesen", "Berlin", 10)
+        mock_fetch_pages.assert_called_with("Bauingenieurwesen", "Berlin", 10, progress_callback=None, should_stop=None)
 
         # 2. Normalize 'Bundesweit' to empty string
         mock_fetch_pages.reset_mock()
         self.scraper.fetch_jobs(keyword="Duales Studium Informatik", location="Bundesweit", max_jobs=5)
-        mock_fetch_pages.assert_called_with("Informatik", "", 5)
+        mock_fetch_pages.assert_called_with("Informatik", "", 5, progress_callback=None, should_stop=None)
 
         # 3. Normalize 'Ganz Deutschland' to empty string
         mock_fetch_pages.reset_mock()
         self.scraper.fetch_jobs(keyword="Ausbildung zum Mechatroniker", location="Ganz Deutschland", max_jobs=8)
-        mock_fetch_pages.assert_called_with("Mechatroniker", "", 8)
+        mock_fetch_pages.assert_called_with("Mechatroniker", "", 8, progress_callback=None, should_stop=None)
 
     def test_flask_api_aubi_plus_search(self):
         app.config["TESTING"] = True

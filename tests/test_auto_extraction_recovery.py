@@ -54,6 +54,7 @@ class AutoExtractionRecoveryTestCase(unittest.TestCase):
         ]
 
         progress_payload = {
+            "job_id": self.test_job_id,
             "timestamp": "2026-10-31T12:00:00",
             "last_index": 0,
             "total": 2,
@@ -83,6 +84,11 @@ class AutoExtractionRecoveryTestCase(unittest.TestCase):
             self._saved_jobs = dict(auto_extraction_jobs)
 
         self._patches = [
+            patch.object(
+                app_module,
+                "PROGRESS_DIR",
+                progress_dir,
+            ),
             patch.object(
                 app_module,
                 "AUTO_JOBS_STORE_PATH",

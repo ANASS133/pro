@@ -1,5 +1,29 @@
+from unittest.mock import patch
 import pytest
 from app import app
+
+
+@pytest.fixture(autouse=True)
+def _mock_offline_ai():
+    def _fake_call_llm(prompt: str, system_prompt: str = "", **kwargs):
+        if "Siemens AG" in prompt:
+            text = (
+                "Sehr geehrte Damen und Herren,\n\n"
+                "mit großem Interesse bewerbe ich mich bei der Siemens AG um ein Duales Studium Informatik in Berlin. "
+                "Durch meine praktischen Kenntnisse in Java, SQL und Spring Boot bringe ich eine fundierte Basis mit.\n\n"
+                "Mit freundlichen Grüßen\nMaria Musterfrau"
+            )
+        else:
+            text = (
+                "Sehr geehrter Herr Schmidt,\n\n"
+                "mit großem Interesse bewerbe ich mich bei der Bechtle AG um eine Ausbildung als Fachinformatiker Anwendungsentwicklung in Köln. "
+                "Meine bisherigen Praxisprojekte in Python, React und Docker möchte ich in Ihrer dualen Ausbildung gezielt vertiefen.\n\n"
+                "Mit freundlichen Grüßen\nAnass Sibbi"
+            )
+        return {"success": True, "content": text, "provider": "mock", "model": "mock-llm"}
+
+    with patch("services.ai_provider_manager.ai_manager.complete", side_effect=_fake_call_llm):
+        yield
 
 
 @pytest.fixture

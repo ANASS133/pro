@@ -731,10 +731,9 @@ class PDFService:
             if not overlay_reader.pages:
                 raise Exception('Failed to build overlay PDF')
 
-            base_page.merge_page(overlay_reader.pages[0])
-
             writer = PdfWriter()
             writer.add_page(base_page)
+            writer.pages[0].merge_page(overlay_reader.pages[0])
             if metadata:
                 writer.add_metadata(
                     {

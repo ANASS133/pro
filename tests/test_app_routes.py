@@ -40,17 +40,20 @@ class AppRoutesTestCase(unittest.TestCase):
         response = self.client.get("/api/ausbildungen/file/non_existent.xlsx/preview")
         self.assertEqual(response.status_code, 404)
 
-        # Test preview with existing file if available
-        files_res = self.client.get("/api/ausbildungen/files")
-        files = files_res.get_json().get("files", [])
-        if files:
-            first_fn = files[0]["filename"]
-            prev_res = self.client.get(f"/api/ausbildungen/file/{first_fn}/preview")
-            self.assertEqual(prev_res.status_code, 200)
-            pdata = prev_res.get_json()
-            self.assertTrue(pdata.get("success"))
-            self.assertIn("rows", pdata)
-            self.assertIn("columns", pdata)
+        # Test preview with an isolated test workbook
+        import pandas as pd
+        import app as app_module
+        from services import excel_export_service
+        export_dir = excel_export_service._resolve_dir("AUTO_EXTRACTION_EXPORT_DIR", app_module.AUTO_EXTRACTION_EXPORT_DIR)
+        sample_path = export_dir / "test_preview_sample.xlsx"
+        sample_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([{"title": "Koch", "company": "Test Hotel", "city": "Berlin"}]).to_excel(sample_path, index=False)
+        prev_res = self.client.get("/api/ausbildungen/file/test_preview_sample.xlsx/preview")
+        self.assertEqual(prev_res.status_code, 200)
+        pdata = prev_res.get_json()
+        self.assertTrue(pdata.get("success"))
+        self.assertIn("rows", pdata)
+        self.assertIn("columns", pdata)
 
     def test_ausbildungen_merge_validation(self):
         # Merge with fewer than 2 files should return 400
@@ -150,7 +153,7 @@ class AppRoutesTestCase(unittest.TestCase):
         mock_jobs = [
             {"title": "Koch Azubi", "company": "Hotel Grand", "location": "Berlin", "source": "Arbeitsagentur"}
         ]
-        with patch("app._fetch_combined_jobs") as mock_fetch, patch("app._save_auto_extraction_export_records"), patch("app._save_search_cache_to_disk"):
+        with patch("routes.search._fetch_combined_jobs") as mock_fetch, patch("routes.search._save_auto_extraction_export_records"), patch("routes.search._save_search_cache_to_disk"):
             def side_effect(*args, **kwargs):
                 cb = kwargs.get("progress_callback")
                 if callable(cb):

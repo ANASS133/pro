@@ -318,8 +318,9 @@ class SearchDiscrepancyResolutionTestCase(unittest.TestCase):
         df = pd.read_excel(file_path, sheet_name="Ausbildungsplätze")
         self.assertEqual(len(df), 3)
 
-        # All 21 standard columns present
-        for col in EXCEL_COLUMNS:
+        # All 18 standard columns present
+        from services.excel_export_service import EXCEL_EXPORT_COLUMNS
+        for col in EXCEL_EXPORT_COLUMNS:
             self.assertIn(col, df.columns)
 
         # Companies from all 3 sources are present in the Excel export

@@ -32,14 +32,28 @@ class TestAusbildungDeRegionalRestriction(unittest.TestCase):
 
     def test_caritasverband_duisburg_confirmed_url(self):
         """Test 1: Caritasverband Duisburg resolves to confirmed external application URL."""
+        import responses
+        expected_url = "https://karriere.caritas-duisburg.de/de/jobposting/ac45ef7f59e960a30727f17e38105721c14c12aa0/apply?ref=ausde"
+        listing_url = "https://www.ausbildung.de/stellen/ausbildung-pflegefachmann-frau-w-m-d-ambulante-pflege-bei-caritasverband-duisburg-e-v-in-duisburg-21cbad0c-d6f5-40a3-a20b-0968f35a8fa0/"
+        responses.add(
+            responses.GET,
+            listing_url,
+            body=f'<html><body><a data-testid="apply-button" href="{expected_url}">Jetzt bewerben</a></body></html>',
+            status=200,
+        )
+        responses.add(
+            responses.GET,
+            expected_url,
+            body='<html><body><form><input name="first_name" type="text"/><input name="email" type="email"/><button type="submit">Bewerbung absenden</button></form></body></html>',
+            status=200,
+        )
         job = {
             "company": "Caritasverband Duisburg e.V.",
             "title": "Ausbildung Pflegefachmann/-frau (w/m/d)",
-            "job_listing_url": "https://www.ausbildung.de/stellen/ausbildung-pflegefachmann-frau-w-m-d-ambulante-pflege-bei-caritasverband-duisburg-e-v-in-duisburg-21cbad0c-d6f5-40a3-a20b-0968f35a8fa0/",
+            "job_listing_url": listing_url,
             "source": "ausbildung.de",
         }
         res = self.extractor.extract_vacancy(job, driver=None)
-        expected_url = "https://karriere.caritas-duisburg.de/de/jobposting/ac45ef7f59e960a30727f17e38105721c14c12aa0/apply?ref=ausde"
 
         self.assertEqual(res["direct_application_url"], expected_url)
         self.assertEqual(res["form_link"], expected_url)
@@ -49,14 +63,28 @@ class TestAusbildungDeRegionalRestriction(unittest.TestCase):
 
     def test_uniklinik_koeln_confirmed_url(self):
         """Test 2: Uniklinik Köln resolves to confirmed external application form URL."""
+        import responses
+        expected_url = "https://www.info-online.org/web/AVA/bewerbform.php?GUID=fb27dad5468ca8d9c4967a69ab3ae139"
+        listing_url = "https://www.ausbildung.de/stellen/verkuerzte-ausbildung-pflegefachfrau-pflegefachmann-w-m-d-einstieg-ins-2-ausbildungsjahr-zum-januar-april-august-oder-oktober-bei-uniklinik-koeln-in-koeln-8e4784cc-e346-4856-8a3c-133f70c0d752/"
+        responses.add(
+            responses.GET,
+            listing_url,
+            body=f'<html><body><script>self.__next_f.push([1,"\\"applicationOptions\\":{{\\"url\\":\\"{expected_url}\\",\\"email\\":null}}"])</script><a data-testid="apply-button" href="{expected_url}">Online bewerben</a></body></html>',
+            status=200,
+        )
+        responses.add(
+            responses.GET,
+            expected_url,
+            body='<html><head><title>Online-Bewerbung Uniklinik Köln</title></head><body><h1>Bewerbungsformular</h1><form action="/submit" method="post"><input name="vorname" type="text"/><input name="nachname" type="text"/><input name="email" type="email"/><button type="submit">Bewerbung absenden</button></form></body></html>',
+            status=200,
+        )
         job = {
             "company": "Uniklinik Köln",
             "title": "Verkürzte Ausbildung Pflegefachfrau / Pflegefachmann (w/m/d)",
-            "job_listing_url": "https://www.ausbildung.de/stellen/verkuerzte-ausbildung-pflegefachfrau-pflegefachmann-w-m-d-einstieg-ins-2-ausbildungsjahr-zum-januar-april-august-oder-oktober-bei-uniklinik-koeln-in-koeln-8e4784cc-e346-4856-8a3c-133f70c0d752/",
+            "job_listing_url": listing_url,
             "source": "ausbildung.de",
         }
         res = self.extractor.extract_vacancy(job, driver=None)
-        expected_url = "https://www.info-online.org/web/AVA/bewerbform.php?GUID=fb27dad5468ca8d9c4967a69ab3ae139"
 
         self.assertEqual(res["direct_application_url"], expected_url)
         self.assertEqual(res["form_link"], expected_url)

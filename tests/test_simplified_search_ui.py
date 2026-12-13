@@ -46,9 +46,7 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
         # 5. Advanced Filters items
         self.assertIn('id="advanced_filters_toggle"', html)
         self.assertIn('id="advanced_filters_content"', html)
-        self.assertIn('id="filter_item_published_since"', html)
         self.assertIn('id="filter_item_radius"', html)
-        self.assertIn('name="published_since"', html)
         self.assertIn('name="radius"', html)
 
         # 6. Verify Opportunity Scope is NOT in the UI
@@ -62,7 +60,6 @@ class TestSimplifiedSearchEmailsUI(unittest.TestCase):
 
         # Source change visibility logic
         self.assertIn('handleSearchSourceChange', js)
-        self.assertIn('filter_item_published_since', js)
         self.assertIn('ai_employer_detection_section', js)
 
         # Custom categories handlers

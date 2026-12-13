@@ -34,6 +34,82 @@ class TestCVExtractionIntegrity(unittest.TestCase):
         cls.app = app
         cls.client = cls.app.test_client()
         cls.has_real_dossier = REAL_DOSSIER_PATH.exists()
+        cls._temp_clients_ctx = None
+        cls._orig_clients_dir = None
+        if not cls.has_real_dossier:
+            import tempfile
+            from fpdf import FPDF
+
+            cls._temp_clients_ctx = tempfile.TemporaryDirectory()
+            tmp_clients = Path(cls._temp_clients_ctx.name)
+            cls._orig_clients_dir = client_manager.clients_dir
+            client_manager.clients_dir = tmp_clients
+
+            cid = "anass_sibbi_cc42f2"
+            cdir = tmp_clients / cid
+            docs_dir = cdir / "documents"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            pdf = FPDF()
+            pdf.add_page()
+            pdf.set_font("Helvetica", size=11)
+            for line in [
+                "Lebenslauf",
+                "ANASS SIBBI",
+                "Softwareentwickler | Full-Stack-Entwickler",
+                "Casablanca, Marokko",
+                "anass.sibbi@example.com",
+                "+212 600 000000",
+                "Zielberuf: Fachinformatiker",
+                "Berufserfahrung",
+                "01/2024 - 06/2024: Full-Stack-Entwickler, Tech GmbH",
+                "07/2023 - 12/2023: Softwareentwickler, Web AG",
+                "01/2023 - 06/2023: Backend Entwickler, Cloud KG",
+                "07/2022 - 12/2022: Praktikant Entwicklung, App OHG",
+                "Ausbildung",
+                "09/2019 - 06/2022: Bachelor Informatik, Universitaet Casablanca",
+                "09/2017 - 06/2019: Diplom Webentwicklung, Institut Tech",
+                "09/2016 - 06/2017: Zertifikat Softwaretechnik, Akademie Nord",
+                "09/2013 - 06/2016: Abitur, Lycee Hassan II",
+                "Kenntnisse: Python, React, TypeScript, Docker, SQL",
+            ]:
+                pdf.cell(0, 7, line, ln=True)
+            (docs_dir / "Lebenslauf.pdf").write_bytes(bytes(pdf.output()))
+
+            profile = {
+                "id": cid,
+                "applicant": {
+                    "personal": {
+                        "first_name": "ANASS",
+                        "last_name": "SIBBI",
+                        "full_name": "ANASS SIBBI",
+                    },
+                    "contact": {
+                        "email": "anass.sibbi@example.com",
+                        "phone": "+212 600 000000",
+                        "address": {
+                            "street": "Rue Exemple 10",
+                            "postal_code": "20000",
+                            "city": "Casablanca",
+                            "country": "Marokko",
+                        },
+                    },
+                    "professional_profile": {
+                        "current_title": "Softwareentwickler | Full-Stack-Entwickler",
+                        "target_occupation": "Fachinformatiker",
+                        "experience_level": "Berufserfahren",
+                        "years_of_experience": 2.0,
+                    },
+                },
+                "documents": [{"filename": "Lebenslauf.pdf", "type": "cv", "path": str(docs_dir / "Lebenslauf.pdf")}],
+            }
+            (cdir / "profile.json").write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._orig_clients_dir is not None:
+            client_manager.clients_dir = cls._orig_clients_dir
+        if cls._temp_clients_ctx is not None:
+            cls._temp_clients_ctx.cleanup()
 
     def test_01_multi_document_classification(self):
         """Verifies DocumentClassifier isolates CV from certificates, ZAB evaluations, and translations."""
@@ -249,14 +325,27 @@ class TestCVExtractionIntegrity(unittest.TestCase):
         self.assertEqual(sync_res.status_code, 200)
         self.assertTrue(sync_res.get_json()["success"])
 
-        # 3. Generate personalized letter
-        gen_res = self.client.post("/api/ai-generate-anschreiben", json={
-            "client_id": "anass_sibbi_cc42f2",
-            "company": "Bechtle AG",
-            "position": "Fachinformatiker Anwendungsentwicklung",
-            "city": "Köln",
-            "contact_person": "Frau Dr. Julia Meyer"
-        })
+        # 3. Generate personalized letter (mock AI provider offline)
+        from unittest.mock import patch
+        fake_ai = {
+            "success": True,
+            "content": (
+                "Sehr geehrte Frau Dr. Julia Meyer,\n\n"
+                "gerne bewerbe ich mich bei der Bechtle AG in Köln um eine Ausbildung als "
+                "Fachinformatiker Anwendungsentwicklung.\n\n"
+                "Mit freundlichen Grüßen\nANASS SIBBI\nCasablanca, Marokko"
+            ),
+            "provider": "mock",
+            "model": "mock-llm",
+        }
+        with patch("services.ai_provider_manager.ai_manager.complete", return_value=fake_ai):
+            gen_res = self.client.post("/api/ai-generate-anschreiben", json={
+                "client_id": "anass_sibbi_cc42f2",
+                "company": "Bechtle AG",
+                "position": "Fachinformatiker Anwendungsentwicklung",
+                "city": "Köln",
+                "contact_person": "Frau Dr. Julia Meyer"
+            })
         self.assertEqual(gen_res.status_code, 200)
         letter_text = gen_res.get_json()["text"]
 

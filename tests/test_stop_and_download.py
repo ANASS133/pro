@@ -12,6 +12,7 @@ EXPECTED_EXCEL_COLUMNS = [
 ]
 
 from app import (
+    PROGRESS_DIR,
     app,
     auto_extraction_jobs,
     auto_extraction_jobs_lock,
@@ -25,7 +26,8 @@ class StopAndDownloadTestCase(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
         self.job_id = "test-stop-download-12345"
-        self.progress_dir = Path("data") / "progress"
+        import app as app_module
+        self.progress_dir = Path(app_module.PROGRESS_DIR)
         self.progress_dir.mkdir(parents=True, exist_ok=True)
         self.progress_file = self.progress_dir / "auto_extraction_progress.json"
 
@@ -94,6 +96,7 @@ class StopAndDownloadTestCase(unittest.TestCase):
     def test_sync_progress_into_job(self):
         # Write progress with extracted email to disk
         progress_data = {
+            "job_id": self.job_id,
             "last_index": 0,
             "total": 2,
             "stats": {"emails_found": 1},
@@ -101,6 +104,7 @@ class StopAndDownloadTestCase(unittest.TestCase):
                 {
                     "title": "Azubi Hotelfachmann",
                     "company": "Grand Hotel Berlin",
+                    "location": "Berlin",
                     "email": "karriere@grandhotel.test",
                     "email_extracted": True,
                     "email_type": "recruitment",
@@ -127,6 +131,7 @@ class StopAndDownloadTestCase(unittest.TestCase):
     def test_stop_endpoint_stops_and_syncs(self):
         # Progress on disk with newly extracted email
         progress_data = {
+            "job_id": self.job_id,
             "last_index": 0,
             "total": 2,
             "stats": {"emails_found": 1},
@@ -134,6 +139,7 @@ class StopAndDownloadTestCase(unittest.TestCase):
                 {
                     "title": "Azubi Hotelfachmann",
                     "company": "Grand Hotel Berlin",
+                    "location": "Berlin",
                     "email": "info@grandhotel.test",
                     "email_extracted": True,
                     "email_type": "official",

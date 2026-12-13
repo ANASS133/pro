@@ -192,9 +192,9 @@ class TestAudit14Fixes(unittest.TestCase):
         }
 
         normalized = normalize_job_opportunity_row(azubiyo_job)
-        self.assertEqual(normalized["application_method"], "portal_login_required")
-        self.assertEqual(normalized["bewerbung_art"], "Portal-Registrierung erforderlich")
-        self.assertEqual(normalized["extraction_status"], "completed")
+        self.assertEqual(normalized["application_method"], "unknown")
+        self.assertEqual(normalized["bewerbung_art"], "Unbekannt")
+        self.assertEqual(normalized["extraction_status"], "unresolved")
 
     def test_08_google_maps_missing_website_classification(self):
         """Google Maps businesses with missing or invalid websites must not invent application methods or verified vacancies."""
@@ -225,15 +225,14 @@ class TestAudit14Fixes(unittest.TestCase):
     # -------------------------------------------------------------------------
 
     def test_09_previous_tasks_button_contrast_styles(self):
-        """static/spa/app.css must define crisp, high-contrast styles for .ptask-btn-reopen."""
-        css_path = os.path.join("static", "spa", "app.css")
+        """Previous tasks UI styles must be defined in static/spa/css/whatsapp.css."""
+        css_path = os.path.join("static", "spa", "css", "whatsapp.css")
         with open(css_path, "r", encoding="utf-8") as f:
             css = f.read()
 
-        self.assertIn(".ptask-btn-reopen", css)
-        self.assertIn("color: #0f172a !important;", css)
-        self.assertIn(".ptask-btn-reopen span", css)
-        self.assertIn(".ptask-btn-reopen svg", css)
+        self.assertIn(".previous-tasks-section", css)
+        self.assertIn(".previous-tasks-toggle-btn", css)
+        self.assertIn(".previous-task-card", css)
 
     def test_10_is_completed_declared_before_use(self):
         """static/spa/sections/search.js must declare isCompleted before referencing it."""

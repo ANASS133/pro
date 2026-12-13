@@ -65,7 +65,12 @@ def test_debounced_atomic_writer(tmp_path):
 
 
 def test_driver_path_caching():
+    from unittest.mock import patch
     # Cache lookup should return string or None consistently without repeated downloads
-    p1 = get_installed_driver_path("chrome")
-    p2 = get_installed_driver_path("chrome")
-    assert p1 == p2
+    with patch("shutil.which", return_value="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), patch(
+        "webdriver_manager.chrome.ChromeDriverManager.install",
+        return_value="C:\\mock\\chromedriver.exe",
+    ):
+        p1 = get_installed_driver_path("chrome")
+        p2 = get_installed_driver_path("chrome")
+        assert p1 == p2

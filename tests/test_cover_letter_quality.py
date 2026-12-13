@@ -15,7 +15,47 @@ Tests:
 
 import io
 import pytest
+from unittest.mock import patch
 from app import app
+
+
+@pytest.fixture(autouse=True)
+def _mock_offline_ai_cover_letters():
+    def _fake_call_llm(prompt: str, system_prompt: str = "", **kwargs):
+        if "CANCOM" in prompt:
+            company = "CANCOM SE"
+            pos = "Fachinformatiker Systemintegration"
+            salutation = "Sehr geehrte Damen und Herren,"
+        else:
+            company = "Bechtle AG"
+            pos = "Ausbildung Fachinformatiker Anwendungsentwicklung"
+            salutation = "Sehr geehrter Herr Markus Weber,"
+
+        body = (
+            f"{salutation}\n\n"
+            f"gerne möchte ich bei der {company} in der Position {pos} durchstarten. "
+            "In meinen bisherigen Projekten habe ich umfassende Praxis in der Entwicklung moderner Webapplikationen, "
+            "REST-APIs und containerisierter Systeme mit Python, TypeScript, React, Docker und PostgreSQL gesammelt. "
+            "Diese berufliche Erfahrung möchte ich nun im Rahmen einer dualen Ausbildung nach IHK-Standards gezielt "
+            "vertiefen und fundieren, um vom ersten Tag an zuverlässig zum Erfolg Ihrer Teams beizutragen.\n\n"
+            "Besonders reizt mich die strukturierte Verbindung aus fundierter Theorie und anspruchsvollen Kundenprojekten "
+            "in Ihrem Unternehmen. Durch meine eigenständige Arbeitsweise, analytische Problemlösungskompetenz und Freude an "
+            "sauberer Softwarearchitektur arbeite ich mich schnell in neue Technologien und komplexe Systemlandschaften ein. "
+            "In agilen Projektteams habe ich gelernt, Anforderungen präzise zu analysieren, wartbaren Code zu schreiben "
+            "und technische Lösungen verständlich im Team abzustimmen.\n\n"
+            "Darüber hinaus habe ich in mehreren Praxisprojekten vollständige Webanwendungen vom Datenbankschema mit PostgreSQL "
+            "über REST-APIs bis hin zu modernen Benutzeroberflächen mit React und TypeScript eigenverantwortlich umgesetzt, "
+            "automatisierte Tests ergänzt und Container-Deployments mit Docker begleitet. Gerade die Verbindung aus "
+            "strukturiertem Fachunterricht, enger Betreuung im Betrieb und anspruchsvollen Kundenaufgaben bei der Bechtle AG "
+            "passt ideal zu meinem Ziel, meine Kenntnisse auf ein solides berufliches Fundament zu stellen.\n\n"
+            "Gerne überzeuge ich Sie in einem persönlichen Gespräch von meiner Motivation, meiner bisherigen Erfahrung und "
+            "meinem Engagement für eine erfolgreiche Zusammenarbeit. Über eine Einladung zum Vorstellungsgespräch freue ich mich sehr.\n\n"
+            "Mit freundlichen Grüßen\nAnass Sibbi"
+        )
+        return {"success": True, "content": body, "provider": "mock", "model": "mock-llm"}
+
+    with patch("services.ai_provider_manager.ai_manager.complete", side_effect=_fake_call_llm):
+        yield
 from services.cover_letter_engine import (
     CoverLetterEngine,
     JobAnalyzer,

@@ -208,6 +208,9 @@ def _fetch_combined_jobs(
                     "current_task": "Queued in pipeline",
                     "rejection_reasons": {},
                     "discovered_items": [],
+                    "detail_requests": 0,
+                    "details_completed": 0,
+                    "detail_total": 0,
                 }
             self.google_maps_metrics = {
                 "city": location or "Deutschland (Bundesweit)",
@@ -711,8 +714,19 @@ def _fetch_combined_jobs(
                 updates = [dict(row, source="Arbeitsagentur (BundesAPI)") for row in info.get("jobs_delta", [])]
                 phase = info.get("phase", "discovery")
                 with tracker.lock:
-                    tracker.portals[aa_key].update(scanned=info.get("scanned", total_fetched), accepted=total_fetched,
-                        current_task=f"BundesAPI {phase}: {total_fetched} vacancies available", last_activity=time.time())
+                    existing_items = tracker.portals[aa_key].get("discovered_items") or []
+                    if updates and len(existing_items) < 25:
+                        existing_items = (existing_items + updates)[:25]
+                    tracker.portals[aa_key].update(
+                        scanned=info.get("scanned", total_fetched),
+                        accepted=total_fetched,
+                        discovered_items=existing_items,
+                        detail_requests=int(info.get("detail_requests") or 0),
+                        details_completed=int(info.get("details_completed") or 0),
+                        detail_total=int(info.get("detail_total") or 0),
+                        current_task=f"BundesAPI {phase}: {total_fetched} vacancies available",
+                        last_activity=time.time(),
+                    )
                     portal = dict(tracker.portals[aa_key])
                 if progress_callback:
                     progress_callback({"stage": portal["current_task"], "portals": {aa_key: portal},

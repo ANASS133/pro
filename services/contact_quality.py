@@ -730,6 +730,12 @@ def assess_record(record: Dict[str, Any]) -> Dict[str, Any]:
     if status == "verified_email" and rec.get("email_status") != "verified_recruitment":
         rec["extraction_status"] = "email_found" if rec.get("email") else (
             "application_link_found" if rec.get("direct_application_url") else "no_contact_found")
+    elif not status:
+        rec["extraction_status"] = (
+            "email_found" if rec.get("email") else (
+                "application_link_found" if rec.get("direct_application_url") else "discovered"
+            )
+        )
 
     rec["vacancy_type"] = classify_vacancy_type(rec)
     rec["rejected_contacts"] = _merge_rejected(rec.get("rejected_contacts"), rejected)

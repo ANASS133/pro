@@ -72,10 +72,14 @@ def _contact_category(row):
 
 
 def contact_extraction_pending(row):
-    return (opportunity_kind(row) == "PUBLISHED_VACANCY" and not row.get("email") and
-            not row.get("extraction_method") and
-            str(row.get("extraction_status") or "").lower() in {"", "pending", "not_started"} and
-            row.get("email_extracted") is False)
+    status = str(row.get("extraction_status") or "").lower()
+    return (
+        opportunity_kind(row) == "PUBLISHED_VACANCY"
+        and not row.get("email")
+        and not row.get("extraction_method")
+        and status in {"", "pending", "not_started", "discovered", "details_pending"}
+        and row.get("email_extracted") is not True
+    )
 
 
 def prepare_run_rows(records, run_id, selected_sources=None):

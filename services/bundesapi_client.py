@@ -95,6 +95,14 @@ def normalize_job(raw):
                 website = candidate
                 break
     listing = f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{quote(ref, safe='')}" if ref else ""
+    api_email = contact.get("email") or contact.get("emailAdresse") or (description_emails or [""])[0]
+    api_contact_person = (
+        contact.get("name")
+        or contact.get("ansprechpartner")
+        or " ".join(
+            part for part in (str(contact.get("vorname") or "").strip(), str(contact.get("nachname") or "").strip()) if part
+        )
+    )
     return {
         "title": raw.get("stellenangebotsTitel") or raw.get("titel") or "",
         "company": raw.get("firma") or raw.get("arbeitgeber") or "",
@@ -110,12 +118,16 @@ def normalize_job(raw):
         # External listings are not verified application forms.
         "apply_url": external, "direct_application_url": public_url(raw.get("bewerbungsUrl")),
         "employer_website": website, "website": website,
-        "email": contact.get("email") or contact.get("emailAdresse") or (description_emails or [""])[0],
+        "email": api_email,
         "emails": description_emails,
+        "email_extracted": bool(api_email),
+        "email_source_url": listing if api_email else "",
+        "email_source_section": "bundesapi_listing" if api_email else "",
+        "contact_person": str(api_contact_person or "").strip(),
         "phone": contact.get("telefon") or contact.get("telefonnummer") or (phone_link["href"][4:] if phone_link else ""),
         "has_form": False, "email_verified": False,
         "scraped_at": datetime.now(timezone.utc).isoformat(),
-        "extraction_status": "discovered",
+        "extraction_status": "email_found" if api_email else "discovered",
     }
 
 

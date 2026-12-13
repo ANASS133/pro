@@ -166,10 +166,21 @@ class BundesAPIDiscovery:
             metrics["first_result_seconds"] = time.perf_counter() - state["_started"]
         if self.progress_callback:
             try:
-                self.progress_callback({"page": state["page"], "total_fetched": state["result_count"],
-                    "scanned": state["scanned"], "checkpoint_id": state["id"], "status": state["status"],
-                    "phase": state.get("phase", "discovery"), "metrics": dict(metrics),
-                    "jobs_delta": updates, "removed_references": removed})
+                http_metrics = metrics.get("http", {})
+                self.progress_callback({
+                    "page": state["page"],
+                    "total_fetched": state["result_count"],
+                    "scanned": state["scanned"],
+                    "checkpoint_id": state["id"],
+                    "status": state["status"],
+                    "phase": state.get("phase", "discovery"),
+                    "details_completed": state.get("details_completed", 0),
+                    "detail_total": state.get("candidate_count", 0),
+                    "detail_requests": http_metrics.get("detail_requests", 0),
+                    "metrics": dict(metrics),
+                    "jobs_delta": updates,
+                    "removed_references": removed,
+                })
             except Exception:
                 log.warning("BA progress callback failed", exc_info=True)
 
@@ -504,9 +515,14 @@ class BundesAPIAusbildungScraper:
             raise ValueError("BundesAPI discovery is dedicated to Ausbildung")
         factory = lambda **kwargs: BundesAPIClient(**kwargs, delay=self.request_interval, timeout=self.request_timeout or 30)
         engine = BundesAPIDiscovery(client_factory=factory, progress_callback=progress_callback, should_stop=should_stop, cancel_event=cancel_event)
-        summary = engine.create({"category_ids": [entry["id"]], "location": location,
-                                 "max_results": max_jobs, "radius": umkreis,
-                                 "published_since": published_since_days}, background=False)
+        summary = engine.create({
+            "category_ids": [entry["id"]],
+            "location": location,
+            "max_results": max_jobs,
+            "radius": umkreis,
+            "published_since": published_since_days,
+            "fetch_details": False,
+        }, background=False)
         state = engine.status(summary["id"], include_results=True)
         if state["status"] == "failed":
             raise BundesAPIError(f"{state['last_error']} (resume checkpoint {state['id']})")

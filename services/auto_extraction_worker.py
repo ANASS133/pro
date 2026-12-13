@@ -806,6 +806,39 @@ def _run_auto_extraction_job(job_id: str):
                                     ws["last_activity"] = datetime.now().strftime("%H:%M:%S")
 
                 try:
+                    if (
+                        isinstance(job_record, dict)
+                        and job_record.get("discovery_engine") == "BundesAPI"
+                        and job_record.get("detail_status") in ("pending", None, "")
+                        and (job_record.get("refnr") or job_record.get("reference"))
+                    ):
+                        try:
+                            from services.bundesapi_client import BundesAPIClient, authorization_status, normalize_job
+
+                            if authorization_status()["enabled"]:
+                                ref_id = str(job_record.get("refnr") or job_record.get("reference") or "").strip()
+                                report_worker_stage("BundesAPI Details")
+                                ba_client = BundesAPIClient(cancel_event=cancel_event)
+                                try:
+                                    ba_details = ba_client.details(ref_id, listing=job_record)
+                                finally:
+                                    ba_client.close()
+                                if isinstance(ba_details, dict):
+                                    det_norm = normalize_job(ba_details)
+                                    for field in (
+                                        "email", "emails", "phone", "contact_person",
+                                        "employer_website", "website", "direct_application_url",
+                                        "description", "email_source_url", "email_source_section",
+                                    ):
+                                        if det_norm.get(field) and not job_record.get(field):
+                                            job_record[field] = det_norm[field]
+                                    if job_record.get("email"):
+                                        job_record["email_extracted"] = True
+                                        job_record["extraction_status"] = "email_found"
+                                job_record["detail_status"] = "complete"
+                        except Exception as ba_exc:
+                            logger.debug("[AutoJob %s] BundesAPI detail enrichment skipped: %s", job_id[:8], ba_exc)
+
                     kw = str(current_job.get("keyword") or "")
                     worker_ext.search_run_id = str(current_job.get("search_run_id") or "")
                     worker_ext.current_job_index = i

@@ -261,6 +261,9 @@ def classify_extraction_outcome(record: Dict[str, Any]) -> Tuple[str, bool]:
     if raw_status in ("verified_email", "verified_application_form", "verified_application_link"):
         return "manual_review_required", True
 
+    if raw_status in ("discovered", "details_pending", "pending", "not_started"):
+        return raw_status, False
+
     return "no_contact_found", True
 
 

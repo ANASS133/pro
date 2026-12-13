@@ -17,6 +17,11 @@ TEST_BLOCK_NETWORK = os.getenv("TEST_BLOCK_NETWORK", "true").lower() in ("true",
 FUZZY_EMPLOYER_DEDUP_ENABLED = os.getenv("FUZZY_EMPLOYER_DEDUP_ENABLED", "true").lower() in ("true", "1", "yes")
 FUZZY_EMPLOYER_NAME_THRESHOLD = float(os.getenv("FUZZY_EMPLOYER_NAME_THRESHOLD", "88"))
 
+# Email Verification via Reacher Docker HTTP Service (optional)
+EMAIL_VERIFICATION_ENABLED = os.getenv("EMAIL_VERIFICATION_ENABLED", "false").lower() in ("true", "1", "yes")
+REACHER_URL = os.getenv("REACHER_URL", "http://127.0.0.1:8080").strip().rstrip("/")
+REACHER_TIMEOUT_SECONDS = float(os.getenv("REACHER_TIMEOUT_SECONDS", "5.0"))
+
 # Third-party API Credentials
 CAPTCHA_USERID = os.getenv("TRUECAPTCHA_USERID", "").strip()
 CAPTCHA_APIKEY = os.getenv("TRUECAPTCHA_APIKEY", "").strip()

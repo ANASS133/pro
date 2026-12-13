@@ -26,6 +26,13 @@ JobScout is a modular Flask + Vanilla JS Single Page Application for discovering
    ```
    The app listens on `http://127.0.0.1:5000` (check `/health` or `/api/health`).
 
+### Optional: Email Verification (Reacher Docker Service)
+`reacherhq/check-if-email-exists` is AGPL-3.0 licensed and runs only as a separate Docker container (never vendored in this repo). To enable pre-flight recipient checks:
+```powershell
+docker run --rm -p 127.0.0.1:8080:8080 reacherhq/check-if-email-exists:latest
+```
+Then set `EMAIL_VERIFICATION_ENABLED=true` and `REACHER_URL=http://127.0.0.1:8080` in `.env`.
+
 ## Documentation Index
 
 - [AGENTS.md](AGENTS.md) — Rules, conventions, and entry points for AI coding agents

@@ -22,3 +22,7 @@
 
 ## Fuzzy Employer De-duplication (`rapidfuzz`)
 - Controlled by `FUZZY_EMPLOYER_DEDUP_ENABLED=true` and `FUZZY_EMPLOYER_NAME_THRESHOLD=88` in `config.py`. Uses `rapidfuzz` when installed and falls back to `difflib.SequenceMatcher` if missing. Fuzzy matching always requires a matching city/PLZ or verified employer domain and never merges on company name alone.
+
+## Email Verification (`reacherhq/check-if-email-exists`)
+- Disabled by default (`EMAIL_VERIFICATION_ENABLED=false`). Run the standalone Docker service (`docker run --rm -p 127.0.0.1:8080:8080 reacherhq/check-if-email-exists:latest`) and set `EMAIL_VERIFICATION_ENABLED=true` + `REACHER_URL=http://127.0.0.1:8080`.
+- If the Docker container is stopped or times out (`REACHER_TIMEOUT_SECONDS=5.0`), recipients are marked `unknown` and bulk email sending is never blocked.

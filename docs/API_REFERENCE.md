@@ -18,7 +18,7 @@ All 299 non-static HTTP routes are organized into 22 Flask Blueprints in `routes
 | `ausbildungen` | `routes/ausbildungen.py` | 10 | `/api/ausbildungen/files`, `/availability`, `/merge`, `/update*`, `/file/<filename>/*` |
 | `cover_letters` | `routes/cover_letters.py` | 29 | `/create-anschreibens`, `/pdf*`, `/api/ai-generate-anschreiben`, `/api/ai-refine-anschreiben`, `/api/generate-pdfs`, `/api/preview-pdf`, `/api/upload-excel`, `/api/create-anschreibens/*` |
 | `pdf_routes` | `routes/pdf_routes.py` | 8 | `/api/pdf/fonts`, `/din5008-presets`, `/stream-preview`, `/ats-tailor`, `/ats-heatmap`, `/batch-ats-eval`, `/culture-vibe`, `/golden-hook` |
-| `email_campaigns` | `routes/email_campaigns.py` | 17 | `/send-emails`, `/send`, `/send-email`, `/send-bulk`, `/api/campaign/save`, `/api/send-emails/*`, `/api/send-bulk/*` |
+| `email_campaigns` | `routes/email_campaigns.py` | 18 | `/send-emails`, `/send`, `/send-email`, `/send-bulk`, `/api/campaign/save`, `/api/send-emails/*`, `/api/send-bulk/*` (incl. `/verify-emails`) |
 | `campaigns` | `routes/campaigns.py` | 4 | `/api/campaigns`, `/api/campaigns/<id>`, `/api/campaigns/<id>/attachments/<att_id>` |
 | `dashboard_profiles` | `routes/dashboard_profiles.py` | 7 | `/api/profile/<id>`, `/api/firebase/*`, `/api/dashboard/campaigns`, `/api/campaign/delete/<id>`, `/dashboard/delete/<id>` |
 | `clients` | `routes/clients.py` | 15 | `/api/clients*`, `/api/clients/<id>/documents*`, `/api/clients/<id>/reparse`, `/api/clients/ingest-cv`, `/api/profiles/active` |

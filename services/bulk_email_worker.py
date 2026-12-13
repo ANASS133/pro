@@ -1111,6 +1111,24 @@ def _execute_bulk_send(
             return {"success": False, "message": "Keine Datenzeilen in der hochgeladenen Datei gefunden"}, 400
         campaign_mode = "upload"
 
+    excluded_emails = {
+        _normalize_email(e)
+        for e in (payload.get("excluded_emails") or [])
+        if _normalize_email(e)
+    }
+    if excluded_emails:
+        rec_col = str(recipient_column or "").strip()
+        source_rows = [
+            row
+            for row in source_rows
+            if _normalize_email(
+                (row.get(rec_col) if rec_col and isinstance(row, dict) else None)
+                or _extract_email_from_row(row)
+            ) not in excluded_emails
+        ]
+        if not source_rows:
+            return {"success": False, "message": "Alle Empfänger wurden ausgeschlossen."}, 400
+
     effective_sender_email = sender_email_input
     effective_app_password = app_password_input
     if campaign:
@@ -1917,6 +1935,18 @@ def _build_bulk_payload_from_request() -> Dict:
     }
     pdf_batch_folder = (request.form.get("pdf_batch_folder") or "").strip()
     payload["pdf_batch_folder"] = pdf_batch_folder
+    raw_excluded = (request.form.get("excluded_emails") or "").strip()
+    if raw_excluded:
+        try:
+            parsed_excluded = json.loads(raw_excluded)
+            if isinstance(parsed_excluded, list):
+                payload["excluded_emails"] = [str(x).strip() for x in parsed_excluded if str(x).strip()]
+            else:
+                payload["excluded_emails"] = []
+        except Exception:
+            payload["excluded_emails"] = [x.strip() for x in re.split(r"[,;\n]+", raw_excluded) if x.strip()]
+    else:
+        payload["excluded_emails"] = []
     if not campaign_id and not transfer_session_id:
         uploaded_rows = _load_bulk_rows_from_upload(request.files.get("data_file"))
         if pdf_batch_folder and uploaded_rows:

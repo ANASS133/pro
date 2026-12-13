@@ -9,6 +9,7 @@ import uuid
 from flask import Blueprint, jsonify, request, send_file
 
 from services.app_helpers import (
+    _extract_email_from_row,
     _is_valid_email,
     _load_bulk_rows_from_upload,
     _normalize_email,
@@ -17,6 +18,7 @@ from services.app_helpers import (
     _render_app_shell,
     _render_email_template_with_row,
 )
+from services.email_verification import verify_emails_batch
 from services.bulk_email_worker import (
     _build_batch_pdf_index,
     _build_bulk_payload_from_request,
@@ -401,6 +403,44 @@ def preview_bulk_upload_file():
         return jsonify({"success": False, "message": str(exc)}), 400
     except Exception as exc:
         return jsonify({"success": False, "message": f"Fehler bei der Dateianalyse: {exc}"}), 500
+
+
+@email_campaigns_bp.route("/api/send-bulk/verify-emails", methods=["POST"])
+def verify_bulk_emails():
+    """Optional pre-flight email verification via external Reacher HTTP service."""
+    try:
+        emails = []
+        if request.is_json:
+            payload = request.get_json(silent=True) or {}
+            raw_list = payload.get("emails") or []
+            if isinstance(raw_list, list):
+                emails = [str(e).strip() for e in raw_list if str(e).strip()]
+        else:
+            data_file = request.files.get("data_file")
+            rec_col = str(request.form.get("recipient_column") or "").strip()
+            if data_file and data_file.filename:
+                rows = _load_bulk_rows_from_upload(data_file)
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    candidate = (row.get(rec_col) if rec_col else None) or _extract_email_from_row(row)
+                    if candidate:
+                        emails.append(str(candidate).strip())
+            elif request.form.get("emails"):
+                import json as _json
+                try:
+                    parsed = _json.loads(request.form.get("emails") or "[]")
+                    if isinstance(parsed, list):
+                        emails = [str(e).strip() for e in parsed if str(e).strip()]
+                except Exception:
+                    emails = []
+
+        verification = verify_emails_batch(emails)
+        return jsonify({"success": True, **verification})
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"success": False, "message": f"Fehler bei der E-Mail-Prüfung: {exc}"}), 500
 
 
 @email_campaigns_bp.route("/api/send-bulk/test-email", methods=["POST"])

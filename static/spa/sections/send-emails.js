@@ -1569,6 +1569,58 @@
             }
         }
 
+        // Optional Reacher Email Verification Pre-Flight
+        window.__cbInvalidEmails = [];
+        const verifyEmailsBtn = document.getElementById('cb-verify-emails-btn');
+        const verifySummaryEl = document.getElementById('cb-verify-summary');
+        const verifyListEl = document.getElementById('cb-verify-list');
+        if (verifyEmailsBtn) {
+            verifyEmailsBtn.addEventListener('click', async () => {
+                verifyEmailsBtn.disabled = true;
+                if (verifySummaryEl) verifySummaryEl.textContent = 'Checking recipients...';
+                try {
+                    const recCol = recipientColumnInput?.value || 'email';
+                    let resp;
+                    if (dataFileInput?.files?.[0]) {
+                        const fd = new FormData();
+                        fd.append('data_file', dataFileInput.files[0]);
+                        fd.append('recipient_column', recCol);
+                        resp = await fetch('/api/send-bulk/verify-emails', { method: 'POST', body: fd });
+                    } else {
+                        const emails = (previewRowsData || []).map(r => r[recCol] || r.email || r.recipient || '').filter(Boolean);
+                        resp = await fetch('/api/send-bulk/verify-emails', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ emails }),
+                        });
+                    }
+                    const data = await resp.json();
+                    if (!resp.ok || !data.success) {
+                        throw new Error(data.message || 'Verification failed');
+                    }
+                    const s = data.summary || {};
+                    const invalidList = Object.values(data.results || {}).filter(r => r.status === 'invalid').map(r => r.email);
+                    window.__cbInvalidEmails = invalidList;
+                    if (verifySummaryEl) {
+                        verifySummaryEl.textContent = data.enabled
+                            ? `Safe: ${s.safe || 0} | Risky: ${s.risky || 0} | Invalid: ${s.invalid || 0} | Unknown: ${s.unknown || 0}`
+                            : `Verification disabled (all ${data.total || 0} marked unknown). Sending is not blocked.`;
+                    }
+                    if (verifyListEl) {
+                        verifyListEl.innerHTML = Object.values(data.results || {}).slice(0, 50).map(r => {
+                            const safeEmail = String(r.email || '').replace(/[<>&"]/g, '');
+                            const safeStatus = String(r.status || 'unknown').replace(/[<>&"]/g, '');
+                            return `<div><code>${safeEmail}</code> — <strong>${safeStatus}</strong></div>`;
+                        }).join('');
+                    }
+                } catch (err) {
+                    if (verifySummaryEl) verifySummaryEl.textContent = `Verification unavailable: ${err.message}. Sending is not blocked.`;
+                } finally {
+                    verifyEmailsBtn.disabled = false;
+                }
+            });
+        }
+
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
             if (!validateStep4()) {
@@ -1583,6 +1635,10 @@
 
             try {
                 const formData = new FormData(form);
+                const excludeInvalidCheckbox = document.getElementById('cb-exclude-invalid-emails');
+                if (excludeInvalidCheckbox && excludeInvalidCheckbox.checked && window.__cbInvalidEmails && window.__cbInvalidEmails.length) {
+                    formData.set('excluded_emails', JSON.stringify(window.__cbInvalidEmails));
+                }
                 const response = await fetch('/api/send-bulk/start', {
                     method: 'POST',
                     body: formData

@@ -707,6 +707,22 @@
                                             </ul>
                                         </div>
 
+                                        <!-- Optional Reacher Email Verification Pre-Flight -->
+                                        <div class="cb-checklist-box" id="cb-email-verify-box" style="margin-top: 12px;">
+                                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                                                <h4 class="cb-checklist-title" style="margin:0;">Recipient Email Verification (Reacher)</h4>
+                                                <button type="button" id="cb-verify-emails-btn" class="cb-check-fix-btn" style="padding:6px 12px;">Verify Recipients</button>
+                                            </div>
+                                            <div id="cb-verify-summary" style="font-size:0.85rem;color:#475569;margin-top:6px;">
+                                                Optional pre-flight check (never blocks sending).
+                                            </div>
+                                            <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:0.85rem;">
+                                                <input type="checkbox" id="cb-exclude-invalid-emails">
+                                                Exclude invalid recipients from send
+                                            </label>
+                                            <div id="cb-verify-list" style="max-height:140px;overflow-y:auto;margin-top:6px;font-size:0.82rem;"></div>
+                                        </div>
+
                                         <!-- Test Email Sender Box -->
                                         <div class="cb-test-email-box">
                                             <div class="cb-test-email-head">

@@ -156,6 +156,12 @@ class GoogleMapsAusbildungVerifier:
     def _fetch_page(self, url: str) -> Optional[str]:
         if not url or not url.startswith("http"):
             return None
+        from scraper.crawl4ai_adapter import fetch_page_with_crawl4ai, resolve_crawler_backend
+
+        if resolve_crawler_backend() == "crawl4ai":
+            rendered = fetch_page_with_crawl4ai(url, timeout=float(self.timeout))
+            if rendered:
+                return rendered
         try:
             timeout_val = (min(3.5, float(self.timeout)), float(self.timeout))
             resp = self.session.get(url, timeout=timeout_val, allow_redirects=True)

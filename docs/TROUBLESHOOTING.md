@@ -35,3 +35,7 @@
 - If `HUEY_ENABLED=true` and jobs stay queued without progressing, start the Huey consumer on Windows with:
   `.\.venv\Scripts\python.exe -m huey.bin.huey_consumer services.task_queue.huey`
 - For tests or single-process debugging, set `HUEY_IMMEDIATE=true` or `HUEY_ENABLED=false`.
+
+## crawl4ai Website Crawler (`CRAWLER_BACKEND`)
+- Controlled by `CRAWLER_BACKEND=current|crawl4ai` (default `current`).
+- Requires `crawl4ai==0.9.6` from `requirements-optional.txt` and `crawl4ai-setup` (Playwright browser install). If `crawl4ai` is not installed or fails on a URL, JobScout automatically falls back to `current` (`requests.Session`).

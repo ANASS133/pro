@@ -45,6 +45,14 @@ To persist background jobs (Auto-Extract Contacts, Bulk Email, Ausbildungen Upda
 ```
 When `HUEY_ENABLED=false` (default), jobs run in daemon `threading.Thread`s inside `app.py`. Set `HUEY_IMMEDIATE=true` in tests for synchronous execution.
 
+### Optional: crawl4ai Website Crawler Backend
+For JavaScript-heavy company career/Impressum pages, JobScout supports `crawl4ai==0.9.6` (Playwright-backed) behind `CRAWLER_BACKEND=current|crawl4ai` (default: `current`).
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-optional.txt
+.\.venv\Scripts\crawl4ai-setup.exe
+```
+If `crawl4ai` is missing or fails at runtime, `scraper/crawl4ai_adapter.py` falls back cleanly to the `current` (`requests` + `BeautifulSoup`) crawler.
+
 ## Documentation Index
 
 - [AGENTS.md](AGENTS.md) — Rules, conventions, and entry points for AI coding agents

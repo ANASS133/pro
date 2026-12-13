@@ -1,2 +1,3 @@
 # Optional / Heavy Dependencies (exact pinned versions)
 weasyprint==70.0
+crawl4ai==0.9.6

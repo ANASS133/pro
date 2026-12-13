@@ -53,6 +53,13 @@ For JavaScript-heavy company career/Impressum pages, JobScout supports `crawl4ai
 ```
 If `crawl4ai` is missing or fails at runtime, `scraper/crawl4ai_adapter.py` falls back cleanly to the `current` (`requests` + `BeautifulSoup`) crawler.
 
+### Optional: docling CV Parser Backend
+JobScout supports `docling-slim==2.158.0` as an optional PDF CV text extractor behind `CV_PARSER_BACKEND=current|docling` (default: `current`).
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-optional.txt
+```
+When `docling` is not installed or fails at runtime, `services/cv_parser.py` falls back cleanly to the `current` PyMuPDF / pdfplumber / pypdf pipeline and preserves the exact candidate profile schema.
+
 ## Documentation Index
 
 - [AGENTS.md](AGENTS.md) — Rules, conventions, and entry points for AI coding agents

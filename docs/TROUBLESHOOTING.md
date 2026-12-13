@@ -39,3 +39,7 @@
 ## crawl4ai Website Crawler (`CRAWLER_BACKEND`)
 - Controlled by `CRAWLER_BACKEND=current|crawl4ai` (default `current`).
 - Requires `crawl4ai==0.9.6` from `requirements-optional.txt` and `crawl4ai-setup` (Playwright browser install). If `crawl4ai` is not installed or fails on a URL, JobScout automatically falls back to `current` (`requests.Session`).
+
+## docling CV Parser (`CV_PARSER_BACKEND`)
+- Controlled by `CV_PARSER_BACKEND=current|docling` (default `current`).
+- Requires `docling-slim==2.158.0` from `requirements-optional.txt`. If missing or failing at runtime, `CVParser.extract_text_from_pdf` automatically falls back to PyMuPDF / pdfplumber / pypdf.

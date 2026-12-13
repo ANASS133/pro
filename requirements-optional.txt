@@ -1,3 +1,4 @@
 # Optional / Heavy Dependencies (exact pinned versions)
 weasyprint==70.0
 crawl4ai==0.9.6
+docling-slim==2.158.0

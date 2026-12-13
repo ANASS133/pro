@@ -56,10 +56,71 @@ class CVParser:
             return bytes(pdf_bytes_or_path)
         return b""
 
+    @staticmethod
+    def is_docling_available() -> bool:
+        """Return True if docling can be imported cleanly."""
+        try:
+            import docling.document_converter  # noqa: F401
+            return True
+        except (ImportError, OSError, Exception):
+            return False
+
+    @classmethod
+    def resolve_cv_parser_backend(cls, mode: Optional[str] = None) -> str:
+        """Resolve effective CV parser backend ('current' or 'docling')."""
+        import config
+
+        selected = str(mode if mode is not None else getattr(config, "CV_PARSER_BACKEND", "current")).strip().lower()
+        if selected == "docling":
+            if cls.is_docling_available():
+                return "docling"
+            logger.warning("CV_PARSER_BACKEND=docling requested, but docling is unavailable; falling back to current.")
+            return "current"
+        return "current"
+
+    @classmethod
+    def extract_text_with_docling(cls, pdf_bytes_or_path) -> str:
+        """Extract structured text from a CV PDF via optional docling backend."""
+        import tempfile
+
+        pdf_bytes = cls._get_pdf_bytes(pdf_bytes_or_path)
+        if not pdf_bytes:
+            return ""
+        tmp_path = None
+        try:
+            from docling.document_converter import DocumentConverter
+
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                tf.write(pdf_bytes)
+                tmp_path = tf.name
+            converter = DocumentConverter()
+            result = converter.convert(tmp_path)
+            doc = getattr(result, "document", None)
+            if doc is None:
+                return ""
+            md = doc.export_to_markdown() if hasattr(doc, "export_to_markdown") else str(doc)
+            # Clean markdown heading/bullet prefixes so downstream CVParser regexes match cleanly
+            cleaned_lines = []
+            for line in str(md or "").splitlines():
+                line = re.sub(r"^\s{0,3}#{1,6}\s+", "", line)
+                line = re.sub(r"^\s*[-*]\s+", "", line)
+                cleaned_lines.append(line.strip())
+            return "\n".join(line for line in cleaned_lines if line).strip()
+        except Exception as exc:
+            logger.warning("docling CV extraction failed (%s); falling back to current.", exc)
+            return ""
+        finally:
+            if tmp_path:
+                try:
+                    Path(tmp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     @classmethod
     def extract_text_from_pdf(cls, pdf_bytes_or_path) -> str:
         """
         Robustly extract text content from a PDF document using a multi-tiered pipeline:
+        - Optional Docling tier when CV_PARSER_BACKEND=docling
         - Tier 1: PyMuPDF (C-engine MuPDF, block & column-sorted extraction)
         - Tier 2: pdfplumber (Layout-preserving & table-aware extraction)
         - Tier 3: Standard pypdf extraction with strict=False & per-page isolation
@@ -69,6 +130,11 @@ class CVParser:
         pdf_bytes = cls._get_pdf_bytes(pdf_bytes_or_path)
         if not pdf_bytes:
             return ""
+
+        if cls.resolve_cv_parser_backend() == "docling":
+            docling_text = cls.extract_text_with_docling(pdf_bytes)
+            if docling_text and len(docling_text) > 20:
+                return docling_text
 
         text_pages: List[str] = []
 

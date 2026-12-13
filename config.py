@@ -32,6 +32,9 @@ HUEY_IMMEDIATE = os.getenv("HUEY_IMMEDIATE", "false").lower() in ("true", "1", "
 # Company Website Crawler Backend ('current' or 'crawl4ai')
 CRAWLER_BACKEND = os.getenv("CRAWLER_BACKEND", "current").strip().lower()
 
+# CV Parser Backend ('current' or 'docling')
+CV_PARSER_BACKEND = os.getenv("CV_PARSER_BACKEND", "current").strip().lower()
+
 # Third-party API Credentials
 CAPTCHA_USERID = os.getenv("TRUECAPTCHA_USERID", "").strip()
 CAPTCHA_APIKEY = os.getenv("TRUECAPTCHA_APIKEY", "").strip()

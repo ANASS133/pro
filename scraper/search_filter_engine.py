@@ -1695,8 +1695,8 @@ def filter_and_deduplicate_jobs(
             job["application_category_name"] = wf["category_name"]
 
         # Use the same conservative vacancy identities as the run/export pipeline.
-        from services.vacancy_identity import identities, _can_merge, merge_vacancies
-        dedupe_keys = identities(job)
+        from services.vacancy_identity import identities, _fuzzy_candidate_keys, _can_merge, merge_vacancies
+        dedupe_keys = identities(job) | _fuzzy_candidate_keys(job)
         orig = next((candidate for key in dedupe_keys for candidate in seen_jobs.get(key, [])
                      if _can_merge(candidate, job)), None)
         if orig is not None:

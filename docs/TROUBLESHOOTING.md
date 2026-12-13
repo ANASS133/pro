@@ -19,3 +19,6 @@
 
 ## Offline Test Guard (`responses`)
 - `tests/conftest.py` blocks unmocked outbound HTTP requests via `responses` (`TEST_BLOCK_NETWORK=true`). If a test fails with `Connection refused by Responses`, register a `responses.add(...)` mock or patch `requests` in that test. To temporarily disable the guard for manual live debugging, set `TEST_BLOCK_NETWORK=false`.
+
+## Fuzzy Employer De-duplication (`rapidfuzz`)
+- Controlled by `FUZZY_EMPLOYER_DEDUP_ENABLED=true` and `FUZZY_EMPLOYER_NAME_THRESHOLD=88` in `config.py`. Uses `rapidfuzz` when installed and falls back to `difflib.SequenceMatcher` if missing. Fuzzy matching always requires a matching city/PLZ or verified employer domain and never merges on company name alone.

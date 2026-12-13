@@ -14,11 +14,19 @@ Separates caching into three strictly isolated categories:
    Never stores employer contacts.
 """
 
+from difflib import SequenceMatcher
 import logging
 import re
 import threading
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
+
+import config
+
+try:
+    from rapidfuzz import fuzz as _rapidfuzz_fuzz
+except ImportError:  # pragma: no cover - optional fallback
+    _rapidfuzz_fuzz = None
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +242,57 @@ def normalize_company_identity(company: str) -> str:
     if len(c) < 3 or c in INVALID_COMPANY_NAMES:
         return ""
     return c
+
+
+_LEGAL_FORM_PATTERNS = (
+    r"\bgmbh\s*(?:&|\+|und)\s*co\.?\s*kg\b",
+    r"\bug(?:\s+haftungsbeschraenkt)?\b",
+    r"\bgmbh\b",
+    r"\bmbh\b",
+    r"\bco\.?\s*kg\b",
+    r"\bkgaa\b",
+    r"\bohg\b",
+    r"\bgbr\b",
+    r"\be\.?\s*k\.?\b",
+    r"\be\.?\s*v\.?\b",
+    r"\bag\b",
+    r"\bkg\b",
+    r"\bug\b",
+    r"\bse\b",
+    r"\bltd\.?\b",
+    r"\binc\.?\b",
+)
+
+
+def normalize_german_company_name(company: str) -> str:
+    """Normalizes German company names (umlauts + legal forms) for fuzzy matching."""
+    base = normalize_company_identity(company)
+    if not base:
+        return ""
+    text = base.casefold()
+    for src, dst in (("ä", "ae"), ("ö", "oe"), ("ü", "ue"), ("ß", "ss")):
+        text = text.replace(src, dst)
+    text = re.sub(r"[.,;/()\-]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    stripped = text
+    for pattern in _LEGAL_FORM_PATTERNS:
+        stripped = re.sub(pattern, " ", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"\s*[&+]\s*", " ", stripped)
+    stripped = re.sub(r"\s+", " ", stripped).strip()
+    return stripped or text
+
+
+def fuzzy_company_similarity(name_a: str, name_b: str) -> float:
+    """Returns 0-100 similarity between two German company names using rapidfuzz."""
+    na = normalize_german_company_name(name_a)
+    nb = normalize_german_company_name(name_b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 100.0
+    if _rapidfuzz_fuzz is not None:
+        return float(_rapidfuzz_fuzz.token_sort_ratio(na, nb))
+    return round(SequenceMatcher(None, na, nb).ratio() * 100.0, 2)
 
 
 def is_valid_company_name(company: str) -> bool:
@@ -457,6 +516,10 @@ class EmployerDomainCache:
         tokens_b = [t for t in re.split(r"[^a-z0-9äöüß]+", cb) if len(t) >= 3 and t not in legal]
         if tokens_a and tokens_b and tokens_a[0] == tokens_b[0]:
             return True
+        if getattr(config, "FUZZY_EMPLOYER_DEDUP_ENABLED", True):
+            threshold = float(getattr(config, "FUZZY_EMPLOYER_NAME_THRESHOLD", 88.0))
+            if fuzzy_company_similarity(comp_a, comp_b) >= threshold:
+                return True
         return False
 
     def get(
@@ -507,6 +570,31 @@ class EmployerDomainCache:
                             continue
                     self.hits += 1
                     return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+            # 4. Fuzzy German company lookup (ONLY when city/PLZ or verified domain also matches)
+            if getattr(config, "FUZZY_EMPLOYER_DEDUP_ENABLED", True) and company:
+                req_city = str(city or "").strip().lower()
+                threshold = float(getattr(config, "FUZZY_EMPLOYER_NAME_THRESHOLD", 88.0))
+                best_entry = None
+                best_score = 0.0
+                for c_key, entry in self._cache_by_company.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    key_city = c_key.split("|", 1)[1] if "|" in c_key else ""
+                    cached_domain = self.normalize_domain(entry.get("_cached_domain") or entry.get("employer_website") or "")
+                    city_match = bool(req_city and key_city and req_city == key_city)
+                    domain_match = bool(domain and cached_domain and domain == cached_domain)
+                    if not (city_match or domain_match):
+                        continue
+                    cached_name = entry.get("_cached_company") or c_key.split("|", 1)[0]
+                    score = fuzzy_company_similarity(company, cached_name)
+                    if score >= threshold and score > best_score:
+                        best_score = score
+                        best_entry = entry
+                if best_entry is not None:
+                    if not (require_explicit_or_non_portal and not best_entry.get("_explicit_override") and is_portal_domain(domain)):
+                        self.hits += 1
+                        return {k: v for k, v in best_entry.items() if not k.startswith("_")}
 
             self.misses += 1
             return None

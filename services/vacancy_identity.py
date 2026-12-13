@@ -3,6 +3,9 @@ import copy
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import config
+from services.employer_cache import EmployerDomainCache, fuzzy_company_similarity
+
 
 def canonical_listing_url(value):
     try:
@@ -109,6 +112,40 @@ def identities(row):
     return keys
 
 
+def _fuzzy_candidate_keys(row):
+    """Candidate bucket keys for fuzzy company matching (never name alone)."""
+    if not getattr(config, "FUZZY_EMPLOYER_DEDUP_ENABLED", True):
+        return set()
+    title = _norm(row.get("title"))
+    if not title:
+        return set()
+    keys = set()
+    city = _norm(row.get("city") or row.get("location"))
+    if city:
+        keys.add(f"fuzzy_tc:{title}|{city}")
+    plz_match = re.search(r"\b\d{5}\b", str(row.get("location") or row.get("postal_code") or ""))
+    if plz_match:
+        keys.add(f"fuzzy_tp:{title}|{plz_match.group(0)}")
+    domain = EmployerDomainCache.normalize_domain(str(row.get("employer_website") or ""))
+    if domain:
+        keys.add(f"fuzzy_td:{title}|{domain}")
+    return keys
+
+
+def _fuzzy_location_or_domain_matches(left, right):
+    dom_l = EmployerDomainCache.normalize_domain(str(left.get("employer_website") or ""))
+    dom_r = EmployerDomainCache.normalize_domain(str(right.get("employer_website") or ""))
+    if dom_l and dom_r and dom_l == dom_r:
+        return True
+    plz_l = re.search(r"\b\d{5}\b", str(left.get("location") or left.get("postal_code") or ""))
+    plz_r = re.search(r"\b\d{5}\b", str(right.get("location") or right.get("postal_code") or ""))
+    if plz_l and plz_r:
+        return plz_l.group(0) == plz_r.group(0)
+    city_l = _norm(left.get("city") or left.get("location"))
+    city_r = _norm(right.get("city") or right.get("location"))
+    return bool(city_l and city_r and city_l == city_r)
+
+
 def _can_merge(left, right):
     if opportunity_kind(left) != opportunity_kind(right):
         return False
@@ -148,7 +185,17 @@ def _can_merge(left, right):
             details.append(detail.replace(city, "") if city else detail)
         if all(details) and details[0] != details[1]:
             return False
-    return bool(shared)
+    if bool(shared):
+        return True
+    if getattr(config, "FUZZY_EMPLOYER_DEDUP_ENABLED", True):
+        title_l, title_r = _norm(left.get("title")), _norm(right.get("title"))
+        if title_l and title_l == title_r and _fuzzy_location_or_domain_matches(left, right):
+            comp_l = str(left.get("company") or "")
+            comp_r = str(right.get("company") or "")
+            threshold = float(getattr(config, "FUZZY_EMPLOYER_NAME_THRESHOLD", 88.0))
+            if fuzzy_company_similarity(comp_l, comp_r) >= threshold:
+                return True
+    return False
 
 
 def merge_vacancies(primary, existing=(), only_primary=False):
@@ -159,8 +206,9 @@ def merge_vacancies(primary, existing=(), only_primary=False):
                 "source", "source_ids", "reference", "refnr", "referenznummer", "id", "job_id", "external_id",
                 "job_listing_url", "url", "external_listing_url", "company", "title", "city", "location", "start_date") if k in row}]
             keys = identities(row)
+            lookup_keys = keys | _fuzzy_candidate_keys(row)
             candidates = []
-            for key in sorted(keys):
+            for key in sorted(lookup_keys):
                 for candidate in index.get(key, []):
                     if not any(candidate is c for c in candidates):
                         candidates.append(candidate)
@@ -197,7 +245,7 @@ def merge_vacancies(primary, existing=(), only_primary=False):
                 sources.update(row.get("sources") or [row.get("source", "")])
                 match["sources"] = sorted(sources - {""})
                 match["source_ids"] = sorted(set(match.get("source_ids", [])) | set(row.get("source_ids", [])))
-            for key in keys:
+            for key in lookup_keys:
                 if not any(match is c for c in index.get(key, [])):
                     index.setdefault(key, []).append(match)
     return result

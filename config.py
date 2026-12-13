@@ -10,7 +10,12 @@ BASE_DIR = Path(__file__).resolve().parent
 # Flask Settings
 SECRET_KEY = os.getenv("SECRET_KEY", "change-me-local")
 DEBUG = os.getenv("DEBUG", "True").lower() in ("true", "1", "yes")
+# Testing & Dev Guards
 TEST_BLOCK_NETWORK = os.getenv("TEST_BLOCK_NETWORK", "true").lower() in ("true", "1", "yes")
+
+# Employer Fuzzy De-duplication (rapidfuzz)
+FUZZY_EMPLOYER_DEDUP_ENABLED = os.getenv("FUZZY_EMPLOYER_DEDUP_ENABLED", "true").lower() in ("true", "1", "yes")
+FUZZY_EMPLOYER_NAME_THRESHOLD = float(os.getenv("FUZZY_EMPLOYER_NAME_THRESHOLD", "88"))
 
 # Third-party API Credentials
 CAPTCHA_USERID = os.getenv("TRUECAPTCHA_USERID", "").strip()
